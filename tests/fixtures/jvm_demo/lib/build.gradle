@@ -1,0 +1,25 @@
+plugins { id 'java-library' }
+
+def libs = rootProject.file('libs')
+dependencies {
+    testImplementation files("$libs/junit-4.13.2.jar", "$libs/hamcrest-core-1.3.jar")
+}
+tasks.withType(JavaCompile).configureEach { options.compilerArgs << '-Xlint:all' }
+
+def execFile = layout.buildDirectory.file('jacoco/test.exec')
+test {
+    useJUnit()
+    testLogging { events 'failed'; exceptionFormat 'short' }
+    doFirst { delete execFile }
+    jvmArgs "-javaagent:$libs/jacocoagent.jar=destfile=${execFile.get().asFile}"
+}
+
+// JaCoCo XML report from the CLI, so the build needs no downloads
+tasks.register('jacocoXml', Exec) {
+    def exec = execFile.get().asFile
+    def classes = layout.buildDirectory.dir('classes/java/main').get().asFile
+    def xml = layout.buildDirectory.file('reports/jacoco/test.xml').get().asFile
+    doFirst { xml.parentFile.mkdirs() }
+    commandLine 'java', '-jar', "$libs/jacococli.jar", 'report', exec,
+        '--classfiles', classes, '--sourcefiles', file('src/main/java'), '--xml', xml
+}

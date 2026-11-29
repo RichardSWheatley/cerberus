@@ -306,8 +306,13 @@ def main():
     p_kbc.add_argument("--kb-dir", help="KB directory")
     p_kbc.set_defaults(func=cmd_kb_check)
 
+    # verify / verify-fix: prove the code works, gate by gate (docs/verify.md)
+    from cerberus.verify.cli import add_parsers as add_verify_parsers
+    add_verify_parsers(sub)
+
     args = parser.parse_args()
-    args.func(args)
+    rc = args.func(args)
+    sys.exit(rc if isinstance(rc, int) else 0)
 
 
 if __name__ == "__main__":

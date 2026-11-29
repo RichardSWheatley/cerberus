@@ -1,0 +1,91 @@
+"""cerberus.toml: per-project settings for `cerberus verify`.
+
+Minimal file:
+
+    [project]
+    platform = "ios"            # c | zephyr | ios | android
+    features = "docs/features-lexi.md"
+
+Everything else has defaults; see docs/verify.md for every key.
+"""
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULTS = {
+    "project": {"platform": "", "features": "", "base": "origin/main", "output": "cerberus-out"},
+    "static": {"rules": [], "engine": ""},
+    "gates": {"skip": []},
+    "c": {
+        "source_dir": ".", "build_dir": "build/cerberus", "cmake_args": [],
+        "warning_flags": "-Wall -Wextra -Wconversion",
+        "sanitizers": "address,undefined", "tsan": False,
+        "coverage_exts": [".c", ".cc", ".cpp"], "test_exclude": r"(^|/)(tests?|unity)/",
+        "hw_command": [], "mull_test_binary": "",
+    },
+    "zephyr": {
+        "zephyr_base": "", "app": ".", "boards": [], "unit_platform": "native_sim",
+        "emulation_platforms": [], "hardware_map": "", "coverage_exts": [".c"],
+        "test_exclude": r"(^|/)tests?/",
+    },
+    "ios": {
+        "workspace": "", "project": "", "scheme": "", "destination": "platform=iOS Simulator,name=iPhone 17",
+        "configurations": ["Debug", "Release"], "test_plan": "", "derived_data": "build/cerberus/DerivedData",
+        "coverage_exts": [".swift", ".m", ".mm", ".c", ".cpp"], "test_exclude": r"(Tests|UITests)/",
+        "strict_concurrency": True, "muter": False,
+    },
+    "android": {
+        "gradlew": "./gradlew", "module": "app", "variant": "Debug",
+        "unit_task": "", "instrumented_task": "", "lint_task": "", "detekt_task": "", "build_tasks": [], "compile_tasks": [], "sanitizer_task": "",
+        "coverage_task": "", "coverage_xml": "", "source_roots": ["src/main/java", "src/main/kotlin"],
+        "benchmark_task": "", "benchmark_json": "", "benchmark_baseline": "", "benchmark_tolerance": 0.10,
+        "coverage_exts": [".kt", ".java"], "test_exclude": r"/(test|androidTest)/",
+        "pitest_task": "",
+    },
+}
+
+
+@dataclass
+class Config:
+    root: Path
+    data: dict = field(default_factory=dict)
+
+    def section(self, name: str) -> dict:
+        merged = dict(DEFAULTS.get(name, {}))
+        merged.update(self.data.get(name, {}))
+        return merged
+
+    @property
+    def platform(self) -> str:
+        return self.section("project")["platform"]
+
+    @property
+    def features_path(self) -> Path:
+        p = self.section("project")["features"]
+        if p:
+            return self.root / p
+        found = sorted((self.root / "docs").glob("features-*.md"))
+        if len(found) == 1:
+            return found[0]
+        raise FileNotFoundError("set [project] features in cerberus.toml "
+                                "(no single docs/features-*.md found)")
+
+    @property
+    def base(self) -> str:
+        return self.section("project")["base"]
+
+    @property
+    def output(self) -> Path:
+        return self.root / self.section("project")["output"]
+
+    @property
+    def skip(self) -> set[str]:
+        return {str(s) for s in self.section("gates")["skip"]}
+
+
+def load(root: Path) -> Config:
+    path = root / "cerberus.toml"
+    data = tomllib.loads(path.read_text()) if path.exists() else {}
+    return Config(root=root, data=data)

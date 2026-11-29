@@ -1,0 +1,7 @@
+[project]
+platform = "c"
+features = "docs/features-demo.md"
+base = "HEAD"
+
+[c]
+source_dir = "."

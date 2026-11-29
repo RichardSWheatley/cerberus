@@ -1,0 +1,142 @@
+"""Zephyr projects: west for builds, Twister for every kind of test.
+
+Test names in the feature list are Twister scenario names (`drivers.mspi.flash`) or
+test directories (`tests/drivers/mspi/flash`). Groups can also map to Twister tags,
+but CERBERUS resolves groups through the feature list so the report can name exactly
+which feature failed.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from .. import coverage as cov
+from ..engine import Gate, Step
+from ..features import TestRef
+from .common import Context, collect_failures, coverage_gate, nothing, static_gate
+
+TWISTER_FAIL = r"^(?:ERROR|INFO)\s+-\s+\S+\s+(\S+)\s+(?:FAILED|ERROR)"
+
+
+def _base(z: dict) -> Path:
+    return Path(z["zephyr_base"] or os.environ.get("ZEPHYR_BASE", "zephyr"))
+
+
+def _selectors(tests: list[TestRef]) -> list[str]:
+    args: list[str] = []
+    for t in tests:
+        args += ["-T", t.name] if "/" in t.name else ["-s", t.name]
+    return args
+
+
+def _twister(z: dict, root: Path, out: Path, platforms: list[str], tests: list[TestRef], extra=()) -> Step:
+    twister = str(_base(z) / "scripts" / "twister")
+    argv = [twister, "--inline-logs", "-v", "-O", str(out)]
+    for p in platforms:
+        argv += ["-p", p]
+    return Step(argv + _selectors(tests) + list(extra), cwd=root)
+
+
+def plan(ctx: Context) -> list[Gate]:
+    z = ctx.cfg.section("zephyr")
+    root = ctx.root
+    out = ctx.cfg.output / "twister"
+    exts = tuple(z["coverage_exts"])
+    twister = str(_base(z) / "scripts" / "twister")
+    gates: list[Gate] = []
+
+    # 1 Build every shipping board, warnings as errors
+    g1 = Gate(1, "Build", "It compiles for every board", requires=("west",), stop_on_fail=True)
+    if z["boards"]:
+        g1.steps = [Step(["west", "build", "-p", "always", "-b", b, "-d", str(ctx.cfg.output / f"build-{b}"),
+                          z["app"], "--", "-DCONFIG_COMPILER_WARNINGS_AS_ERRORS=y"], cwd=root)
+                    for b in z["boards"]]
+    else:
+        g1.skip_reason = "set [zephyr] boards"
+    gates.append(g1)
+
+    # 2 Compiler checks are part of gate 1 (warnings as errors); report it plainly
+    gates.append(Gate(2, "Compiler checks", "No warnings",
+                      skip_reason="covered by gate 1 (CONFIG_COMPILER_WARNINGS_AS_ERRORS)", required=False))
+
+    gates.append(static_gate(ctx, exts + (".h",), head1_exts=(".c", ".h")))
+
+    unit, integ = ctx.tests("unit"), ctx.tests("integration")
+    host = [z["unit_platform"]]
+    g4 = Gate(4, "Unit tests", "Each function does what it claims", requires=(twister,),
+              check=collect_failures(TWISTER_FAIL))
+    if unit:
+        g4.steps = [_twister(z, root, out / "unit", host, unit,
+                             ["--coverage", "--coverage-tool", "gcovr", "--coverage-formats", "lcov"])]
+    else:
+        g4.skip_reason = nothing("unit")
+    gates.append(g4)
+
+    g5 = Gate(5, "Integration tests", "Drivers and subsystems work together", requires=(twister,),
+              check=collect_failures(TWISTER_FAIL))
+    if integ:
+        g5.steps = [_twister(z, root, out / "integration", host, integ,
+                             ["--coverage", "--coverage-tool", "gcovr", "--coverage-formats", "lcov"])]
+    else:
+        g5.skip_reason = nothing("integration")
+    gates.append(g5)
+
+    def lcov_hits() -> cov.Hits:
+        hits: cov.Hits = {}
+        for info in list((out / "unit").rglob("*.info")) + list((out / "integration").rglob("*.info")):
+            for k, v in cov.read_lcov(info, root).items():
+                for ln, n in v.items():
+                    hits.setdefault(k, {})[ln] = hits.get(k, {}).get(ln, 0) + n
+        return hits
+    gc = coverage_gate(ctx, exts, z["test_exclude"], lcov_hits)
+    if not (unit or integ):
+        gc.skip_reason = gc.skip_reason or "nothing selected: no unit or integration tests ran"
+    gates.append(gc)
+
+    # 6 Emulation (Renode) and hardware
+    hw = ctx.tests("hw", "ui")
+    g6 = Gate(6, "Hardware and feature tests", "It works on the part", requires=(twister,),
+              check=collect_failures(TWISTER_FAIL))
+    if hw and z["emulation_platforms"]:
+        g6.steps.append(_twister(z, root, out / "emulation", z["emulation_platforms"], hw))
+    if hw and z["hardware_map"]:
+        g6.steps.append(_twister(z, root, out / "device", [], hw,
+                                 ["--device-testing", "--hardware-map", str(root / z["hardware_map"])]))
+    if not g6.steps:
+        g6.skip_reason = nothing("hw") if not hw else "set [zephyr] emulation_platforms or hardware_map"
+    gates.append(g6)
+
+    # 7 Sanitizers on native_sim
+    san = unit + [t for t in integ if t not in unit]
+    g7 = Gate(7, "Runtime safety", "No memory errors or undefined behaviour", requires=(twister,),
+              check=collect_failures(TWISTER_FAIL))
+    if san:
+        g7.steps = [_twister(z, root, out / "sanitizers", host, san, ["--enable-asan", "--enable-ubsan"])]
+    else:
+        g7.skip_reason = nothing("unit or integration")
+    gates.append(g7)
+
+    perf = ctx.tests("perf")
+    g8 = Gate(8, "Performance and power", "Timing and stack budgets hold", requires=(twister,),
+              check=collect_failures(TWISTER_FAIL))
+    if perf:
+        g8.steps = [_twister(z, root, out / "perf", z["emulation_platforms"] or host, perf)]
+    else:
+        g8.skip_reason = nothing("perf")
+    gates.append(g8)
+
+    reg = ctx.regression_tests("unit", "integration")
+    g9 = Gate(9, "Regression", "Past bugs stay fixed", requires=(twister,), check=collect_failures(TWISTER_FAIL))
+    if reg:
+        g9.steps = [_twister(z, root, out / "regression", host, reg)]
+    else:
+        g9.skip_reason = "no features in the 'regression' group"
+    gates.append(g9)
+    gates.append(Gate(10, "Mutation testing", "The tests fail when the code is wrong", key="mut",
+                      required=False, skip_reason="Mull isn't wired into Twister builds yet"))
+    return gates
+
+
+def single_test_steps(ctx: Context, root: Path, tests: list[TestRef]) -> list[Step]:
+    z = ctx.cfg.section("zephyr")
+    return [_twister(z, root, root / "twister-fix-check", [z["unit_platform"]], tests)]

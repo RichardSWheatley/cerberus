@@ -1,0 +1,15 @@
+[project]
+platform = "android"
+features = "docs/features-demo.md"
+base = "HEAD"
+
+[android]
+gradlew = "gradle"
+module = "lib"
+build_tasks = [":lib:assemble"]
+compile_tasks = [":lib:compileJava"]
+unit_task = ":lib:test"
+coverage_task = ":lib:jacocoXml"
+coverage_xml = "lib/build/reports/jacoco/test.xml"
+source_roots = ["src/main/java"]
+coverage_exts = [".java", ".kt"]

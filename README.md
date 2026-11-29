@@ -163,6 +163,24 @@ identically across providers.
 
 ---
 
+## Verify: prove the code works
+
+Head 3 proves each *finding* is reachable. `python -m cerberus verify` proves the
+*code* works, using the project's own tests: build, compiler checks, the Head 1 scan,
+unit and integration tests (ztest or CTest), Renode and board runs, ASan and UBSan,
+performance, regression tests, changed-line coverage and mutation testing. Pick what
+to verify by feature or group from `docs/features-<project>.md`:
+
+```
+python -m cerberus verify --feature mspi-xip-read
+python -m cerberus verify --group pm --group regression
+python -m cerberus verify --all --strict
+python -m cerberus verify-fix <fix-sha> --feature <id>
+```
+
+Works with Zephyr (west and Twister) and plain CMake projects. Details are in
+`docs/verify.md`; the spec is `docs/verification.md`.
+
 ## Standards Coverage
 
 Every finding is tagged with its rule ID (`MISRA R.15.6`, `CERT INT34-C`,

@@ -1,0 +1,305 @@
+"""Tests for `cerberus verify`.
+
+The C tests build and run a real CMake project (tests/fixtures/c_demo) and plant one
+bug per gate to show that gate catches it. The Gradle tests run a real Gradle project
+(tests/fixtures/jvm_demo) when Gradle and Java are installed. iOS tests check the
+exact xcodebuild commands, since Xcode only runs on macOS.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+sys.path.insert(0, str(REPO))
+
+from cerberus.verify import coverage as cov  # noqa: E402
+from cerberus.verify import features as feat  # noqa: E402
+from cerberus.verify.platforms.android import compare_benchmarks  # noqa: E402
+from cerberus.verify.engine import Outcome  # noqa: E402
+
+needs_cmake = pytest.mark.skipif(not (shutil.which("cmake") and shutil.which("gcc")), reason="needs cmake and gcc")
+needs_gradle = pytest.mark.skipif(not (shutil.which("gradle") and shutil.which("java")), reason="needs gradle and java")
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout
+
+
+def make_repo(tmp_path: Path, fixture: str) -> Path:
+    dst = tmp_path / fixture
+    shutil.copytree(HERE / "fixtures" / fixture, dst)
+    git(dst, "init", "-q")
+    git(dst, "add", "-A")
+    git(dst, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    return dst
+
+
+def verify(repo: Path, *args) -> tuple[int, str]:
+    env = dict(os.environ, PYTHONPATH=str(REPO))
+    p = subprocess.run([sys.executable, "-m", "cerberus.verify", *args, "--root", str(repo)],
+                       capture_output=True, text=True, env=env, cwd=repo, timeout=1800)
+    return p.returncode, p.stdout + p.stderr
+
+
+def status(out: str, key: str) -> str:
+    m = re.search(rf"^\s*{re.escape(key)}\. .+?\s(passed|failed|skipped)\b", out, re.M)
+    return m.group(1) if m else "missing"
+
+
+def edit(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    assert old in text, f"{old!r} not in {path}"
+    path.write_text(text.replace(old, new))
+
+
+# ---------------------------------------------------------------- feature list
+
+TABLE = """
+| Feature id | Groups | What it proves | Tests |
+|---|---|---|---|
+| `scan-shelf` | scan, core | A shelf photo gives the right titles | ui:LexiUITests/ScanShelfUITests, LexiTests/ShelfParserTests |
+| `sync-remove` | sync, regression | Deleting mid-sync doesn't crash | integration:LexiTests/SyncTests |
+| `export` | export | CSV export | |
+"""
+
+
+def test_parse_and_select():
+    fs = feat.parse(TABLE)
+    assert [f.id for f in fs] == ["scan-shelf", "sync-remove", "export"]
+    assert fs[0].tests[0] == feat.TestRef("ui", "LexiUITests/ScanShelfUITests")
+    assert fs[0].tests[1].kind == "unit"
+    assert [f.id for f in feat.select(fs, groups=["core"])] == ["scan-shelf"]
+    assert [f.id for f in feat.select(fs, ids=["export"], groups=["sync"])] == ["export", "sync-remove"]
+    assert [f.id for f in feat.unproven(fs)] == ["export"]
+
+
+def test_unknown_group_is_an_error_not_an_empty_pass():
+    with pytest.raises(feat.FeatureError):
+        feat.select(feat.parse(TABLE), groups=["scna"])
+
+
+def test_duplicate_ids_rejected():
+    with pytest.raises(feat.FeatureError):
+        feat.parse(TABLE + "| `export` | x | dup | a |\n")
+
+
+# ---------------------------------------------------------------- coverage readers
+
+def test_lcov_and_uncovered(tmp_path):
+    info = tmp_path / "c.info"
+    info.write_text("SF:src/a.c\nDA:3,1\nDA:4,0\nDA:5,2\nend_of_record\n")
+    hits = cov.read_lcov(info, tmp_path)
+    assert cov.uncovered({"src/a.c": {3, 4, 9}}, hits) == {"src/a.c": [4]}   # 9 isn't executable
+    assert cov.uncovered({"src/b.c": {1}}, hits) == {"src/b.c": [1]}        # never touched by tests
+
+
+def test_jacoco(tmp_path):
+    (tmp_path / "app/src/main/java/demo").mkdir(parents=True)
+    (tmp_path / "app/src/main/java/demo/Shelf.java").write_text("x")
+    xml = tmp_path / "r.xml"
+    xml.write_text('<report name="r"><package name="demo"><sourcefile name="Shelf.java">'
+                   '<line nr="10" mi="0" ci="3"/><line nr="11" mi="2" ci="0"/></sourcefile></package></report>')
+    hits = cov.read_jacoco(xml, tmp_path, ["app/src/main/java"])
+    assert hits == {"app/src/main/java/demo/Shelf.java": {10: 3, 11: 0}}
+
+
+def test_xccov(tmp_path):
+    js = tmp_path / "c.json"
+    js.write_text(json.dumps({str(tmp_path / "Lexi/Shelf.swift"): [
+        {"line": 1, "isExecutable": False}, {"line": 2, "isExecutable": True, "executionCount": 0},
+        {"line": 3, "isExecutable": True, "executionCount": 4}]}))
+    assert cov.read_xccov(js, tmp_path) == {"Lexi/Shelf.swift": {2: 0, 3: 4}}
+
+
+def test_benchmark_baseline(tmp_path):
+    def bench(ms):
+        return json.dumps({"benchmarks": [{"className": "S", "name": "startup",
+                                           "metrics": {"timeToInitialDisplayMs": {"median": ms}}}]})
+    cur, base = tmp_path / "cur.json", tmp_path / "base.json"
+    cur.write_text(bench(100))
+    o = compare_benchmarks(cur, base, 0.10, Outcome("passed"))
+    assert o.status == "passed" and base.exists()          # first run saves the baseline
+    cur.write_text(bench(108))
+    assert compare_benchmarks(cur, base, 0.10, Outcome("passed")).status == "passed"
+    cur.write_text(bench(125))
+    assert compare_benchmarks(cur, base, 0.10, Outcome("passed")).status == "failed"
+
+
+# ---------------------------------------------------------------- C: real builds and tests
+
+@needs_cmake
+def test_c_feature_and_group_runs(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    # gate 3 is covered by test_c_head1_runs_in_gate_3 (Head 1 exists only in the original CERBERUS)
+    code, out = verify(repo, "verify", "--feature", "sort-shelf", "--skip", "3")
+    assert code == 0, out
+    for key in ("0", "1", "2", "4", "7", "9"):
+        assert status(out, key) == "passed", (key, out)
+    log = (repo / "cerberus-out/logs/gate-4.log").read_text()
+    assert "shelf.sort" in log and "shelf.count" not in log      # only the selected feature ran
+
+    code, out = verify(repo, "verify", "--group", "shelf", "--skip", "3")
+    assert code == 0, out
+    log = (repo / "cerberus-out/logs/gate-4.log").read_text()
+    assert all(t in log for t in ("shelf.count", "shelf.sort", "shelf.null_title"))
+
+
+@needs_cmake
+def test_c_unproven_feature_fails_gate_0(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    code, out = verify(repo, "verify", "--all", "--gates", "0")
+    assert code == 1 and "export-csv" in out
+
+
+@needs_cmake
+def test_c_logic_bug_fails_unit_gate(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    edit(repo / "src/shelf.c", "strcmp(s->titles[j - 1], key) > 0", "strcmp(s->titles[j - 1], key) < 0")
+    code, out = verify(repo, "verify", "--feature", "sort-shelf", "--gates", "1,4")
+    assert code == 1 and status(out, "4") == "failed"
+    assert "shelf.sort: error: [gate 4]" in out
+
+
+@needs_cmake
+def test_c_warning_in_changed_file_fails_gate_2(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    edit(repo / "src/shelf.c", "    s->count = 0;", "    int unused = 3;\n    s->count = 0;")
+    code, out = verify(repo, "verify", "--feature", "add-books", "--gates", "1,2")
+    assert code == 1 and status(out, "2") == "failed" and "unused" in out
+
+
+@needs_cmake
+def test_c_heap_overflow_only_sanitizer_catches(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    with open(repo / "src/shelf.c", "a") as fh:
+        fh.write("\n#include <stdlib.h>\nchar *shelf_copy_first(const shelf_t *s)\n{\n"
+                 "    size_t n = strlen(s->titles[0]);\n    char *out = malloc(n);\n"
+                 "    memcpy(out, s->titles[0], n + 1);\n    return out;\n}\n")
+    edit(repo / "src/shelf.h", "void shelf_sort(shelf_t *s);",
+         "void shelf_sort(shelf_t *s);\nchar *shelf_copy_first(const shelf_t *s);")
+    edit(repo / "tests/test_sort.c", '    CHECK(strcmp(s.titles[2], "Ulysses") == 0);',
+         '    CHECK(strcmp(s.titles[2], "Ulysses") == 0);\n    char *c = shelf_copy_first(&s);\n'
+         "    CHECK(c[0] == 'B');\n    free(c);")
+    code, out = verify(repo, "verify", "--feature", "sort-shelf", "--gates", "1,4,cov,7")
+    assert status(out, "4") == "passed"            # the ordinary test run misses it
+    assert status(out, "cov") == "passed"
+    assert status(out, "7") == "failed"            # the sanitizer run catches it
+    assert "heap-buffer-overflow" in (repo / "cerberus-out/logs/gate-7.log").read_text()
+
+
+@needs_cmake
+def test_c_untested_change_fails_coverage(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    edit(repo / "src/shelf.c", "size_t shelf_count(const shelf_t *s)\n{\n    return s->count;",
+         "size_t shelf_count(const shelf_t *s)\n{\n    if (s == NULL) {\n        return 0;\n    }\n    return s->count;")
+    code, out = verify(repo, "verify", "--feature", "add-books", "--gates", "1,4,cov")
+    assert status(out, "cov") == "failed"
+    assert re.search(r"src/shelf\.c:\d+: error: \[gate cov\]", out)
+
+
+@needs_cmake
+def test_c_perf_runs_with_all(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    code, out = verify(repo, "verify", "--group", "perf", "--gates", "1,8")
+    assert status(out, "8") == "passed", out
+
+
+@needs_cmake
+def test_c_bug_first_rule(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    # The bug: empty titles accepted, and the regression test removed.
+    edit(repo / "src/shelf.c", "if (title == NULL || title[0] == '\\0') {", "if (title == NULL) {")
+    (repo / "tests/test_null_title.c").unlink()
+    edit(repo / "CMakeLists.txt", "add_test(NAME shelf.null_title COMMAND test_null_title)\n", "")
+    edit(repo / "CMakeLists.txt", "foreach(t count sort null_title big_shelf)", "foreach(t count sort big_shelf)")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "bug")
+    # The fix, with its regression test.
+    git(repo, "checkout", "HEAD~1", "--", "src/shelf.c", "tests/test_null_title.c", "CMakeLists.txt")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "fix")
+
+    code, out = verify(repo, "verify-fix", "HEAD", "--feature", "reject-bad-title")
+    assert code == 0 and "before fix:   tests failed" in out and "after fix:    passed" in out, out
+    code, out = verify(repo, "verify-fix", "HEAD", "--feature", "sort-shelf")
+    assert code == 1 and "don't catch the bug" in out
+
+
+def _has_head1() -> bool:
+    import importlib.util
+    try:
+        return importlib.util.find_spec("cerberus.scanner") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+@needs_cmake
+@pytest.mark.skipif(not _has_head1(), reason="Head 1 scanner is only in the original CERBERUS")
+def test_c_head1_runs_in_gate_3(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    code, out = verify(repo, "verify", "--feature", "sort-shelf", "--all", "--gates", "3")
+    log = (repo / "cerberus-out/logs/gate-3.log").read_text()
+    assert "cerberus.cli scan" in log and "HEAD 1" in log
+    assert status(out, "3") == "failed"      # Head 1 flags strcmp (S201) in shelf_sort
+
+
+# ---------------------------------------------------------------- Gradle: real builds and tests
+
+def _gradle_fixture_ready() -> bool:
+    libs = HERE / "fixtures/jvm_demo/libs"
+    return all((libs / j).exists() for j in ("junit-4.13.2.jar", "hamcrest-core-1.3.jar",
+                                              "jacocoagent.jar", "jacococli.jar"))
+
+
+needs_gradle_libs = pytest.mark.skipif(not _gradle_fixture_ready(), reason="run tests/fixtures/jvm_demo/fetch-libs.sh")
+
+
+@needs_gradle
+@needs_gradle_libs
+def test_gradle_group_logic_and_coverage(tmp_path):
+    repo = make_repo(tmp_path, "jvm_demo")
+    code, out = verify(repo, "verify", "--group", "core", "--gates", "0,1,2,4,9")
+    assert code == 0, out
+    log = (repo / "cerberus-out/logs/gate-4.log").read_text()
+    assert "--tests demo.ShelfTest.countsBooks --tests demo.ShelfTest.sortsTitles" in log
+
+    src = repo / "lib/src/main/java/demo/Shelf.java"
+    edit(src, "Collections.sort(copy);", "Collections.sort(copy, Collections.reverseOrder());")
+    code, out = verify(repo, "verify", "--feature", "sort-shelf", "--gates", "1,4")
+    assert code == 1 and "ShelfTest > sortsTitles: error: [gate 4]" in out
+    git(repo, "checkout", "-q", ".")
+
+    edit(src, "    public int count() {\n        return titles.size();",
+         "    public int count() {\n        if (titles.isEmpty()) {\n            return 0;\n        }\n        return titles.size();")
+    code, out = verify(repo, "verify", "--feature", "sort-shelf", "--gates", "1,4,cov")
+    assert status(out, "cov") == "failed"
+    code, out = verify(repo, "verify", "--feature", "add-books", "--feature", "reject-bad-title", "--gates", "1,4,cov")
+    assert status(out, "cov") == "passed", out
+
+
+# ---------------------------------------------------------------- iOS: exact commands
+
+def test_ios_commands(tmp_path):
+    repo = tmp_path / "app"
+    (repo / "docs").mkdir(parents=True)
+    git(repo.parent, "init", "-q", str(repo))
+    (repo / "docs/features-lexi.md").write_text(TABLE)
+    (repo / "cerberus.toml").write_text(
+        '[project]\nplatform = "ios"\nfeatures = "docs/features-lexi.md"\n\n'
+        '[ios]\nproject = "Lexi.xcodeproj"\nscheme = "Lexi"\n'
+        'destination = "platform=iOS Simulator,name=iPhone 17"\n')
+    code, out = verify(repo, "verify", "--group", "scan", "--dry-run")
+    assert "-only-testing:LexiTests/ShelfParserTests -enableCodeCoverage YES" in out
+    assert re.search(r"xcodebuild .* test .*-only-testing:LexiUITests/ScanShelfUITests", out)
+    assert "-enableThreadSanitizer YES" in out
+    assert "-enableAddressSanitizer YES -enableUndefinedBehaviorSanitizer YES" in out
+    assert "SWIFT_STRICT_CONCURRENCY=complete" in out
+    # the regression gate runs every regression feature, whatever the selection
+    assert re.search(r"regression\.xcresult -only-testing:LexiTests/SyncTests", out)

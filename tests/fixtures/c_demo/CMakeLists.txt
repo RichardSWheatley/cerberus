@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.16)
+project(shelf C)
+enable_testing()
+add_library(shelf src/shelf.c)
+target_include_directories(shelf PUBLIC src)
+
+foreach(t count sort null_title big_shelf)
+  add_executable(test_${t} tests/test_${t}.c)
+  target_link_libraries(test_${t} shelf)
+endforeach()
+
+add_test(NAME shelf.count      COMMAND test_count)
+add_test(NAME shelf.sort       COMMAND test_sort)
+add_test(NAME shelf.null_title COMMAND test_null_title)
+add_test(NAME shelf.big_shelf  COMMAND test_big_shelf)
