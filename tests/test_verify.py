@@ -227,7 +227,7 @@ def test_c_bug_first_rule(tmp_path):
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "fix")
 
     code, out = verify(repo, "verify-fix", "HEAD", "--feature", "reject-bad-title")
-    assert code == 0 and "before fix:   tests failed" in out and "after fix:    passed" in out, out
+    assert code == 0 and "before fix:   shelf.null_title failed" in out and "bug-first rule: met" in out, out
     code, out = verify(repo, "verify-fix", "HEAD", "--feature", "sort-shelf")
     assert code == 1 and "don't catch the bug" in out
 
@@ -273,7 +273,7 @@ def test_gradle_group_logic_and_coverage(tmp_path):
     src = repo / "lib/src/main/java/demo/Shelf.java"
     edit(src, "Collections.sort(copy);", "Collections.sort(copy, Collections.reverseOrder());")
     code, out = verify(repo, "verify", "--feature", "sort-shelf", "--gates", "1,4")
-    assert code == 1 and "ShelfTest > sortsTitles: error: [gate 4]" in out
+    assert code == 1 and "demo.ShelfTest.sortsTitles: error: [gate 4]" in out
     git(repo, "checkout", "-q", ".")
 
     edit(src, "    public int count() {\n        return titles.size();",
@@ -295,7 +295,9 @@ def test_ios_commands(tmp_path):
         '[project]\nplatform = "ios"\nfeatures = "docs/features-lexi.md"\n\n'
         '[ios]\nproject = "Lexi.xcodeproj"\nscheme = "Lexi"\n'
         'destination = "platform=iOS Simulator,name=iPhone 17"\n')
-    code, out = verify(repo, "verify", "--group", "scan", "--dry-run")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    code, out = verify(repo, "verify", "--group", "scan", "--dry-run", "--base", "HEAD")
     assert "-only-testing:LexiTests/ShelfParserTests -enableCodeCoverage YES" in out
     assert re.search(r"xcodebuild .* test .*-only-testing:LexiUITests/ScanShelfUITests", out)
     assert "-enableThreadSanitizer YES" in out
@@ -303,3 +305,115 @@ def test_ios_commands(tmp_path):
     assert "SWIFT_STRICT_CONCURRENCY=complete" in out
     # the regression gate runs every regression feature, whatever the selection
     assert re.search(r"regression\.xcresult -only-testing:LexiTests/SyncTests", out)
+
+
+# ---------------------------------------------------------------- review findings: each one proven fixed
+
+@needs_cmake
+def test_invalid_base_is_an_error(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    code, out = verify(repo, "verify", "--changed", "--base", "no-such-rev")
+    assert code == 2 and "doesn't exist" in out
+
+
+@needs_cmake
+def test_unknown_gate_is_an_error(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    for flag in ("--gates", "--skip"):
+        code, out = verify(repo, "verify", "--all", flag, "1,44")
+        assert code == 2 and "unknown gate" in out, (flag, out)
+
+
+@needs_cmake
+def test_dry_run_is_planned_not_passed(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    code, out = verify(repo, "verify", "--feature", "sort-shelf", "--dry-run")
+    assert "PLANNED" in out and "PASSED" not in out, out
+    assert not (repo / "build").exists(), "a dry run builds and runs nothing"
+
+
+@needs_cmake
+def test_nothing_ran_fails_under_strict(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    code, out = verify(repo, "verify", "--feature", "export-csv", "--gates", "4", "--strict")
+    assert "NOTHING RAN" in out and code == 1, out
+
+
+@needs_cmake
+def test_unmapped_change_selects_every_feature(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    (repo / "src/util.c").write_text("int util_noop(void) { return 0; }\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "util")
+    code, out = verify(repo, "verify", "--changed", "--base", "HEAD~1", "--dry-run")
+    assert "src/util.c" in out and "every feature was selected" in out, out
+    assert "-R '^(shelf\\.count|shelf\\.sort|shelf\\.null_title)$'" in out, out
+
+
+@needs_cmake
+def test_misspelt_test_fails_the_gate(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    edit(repo / "docs/features-demo.md", "| shelf.sort |", "| shelf.sortt |")
+    code, out = verify(repo, "verify", "--feature", "sort-shelf", "--gates", "1,4")
+    assert code == 1 and status(out, "4") == "failed"
+    assert "shelf.sortt: error: [gate 4] test not found (never ran)" in out
+
+
+@needs_cmake
+def test_verify_fix_with_missing_test_is_not_proven(tmp_path):
+    repo = make_repo(tmp_path, "c_demo")
+    edit(repo / "src/shelf.c", "strcmp(s->titles[j - 1], key) > 0", "strcmp(s->titles[j - 1], key) >= 0")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "harmless")
+    edit(repo / "docs/features-demo.md", "| shelf.null_title |", "| shelf.no_such_test |")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "map")
+    code, out = verify(repo, "verify-fix", "HEAD~1", "--feature", "reject-bad-title")
+    assert code == 1 and "NOT proven" in out, out
+
+
+def test_early_compiler_warning_survives_a_long_log():
+    from cerberus.verify.engine import _bounded, LOG_HEAD, LOG_TAIL
+    text = "src/a.c:3:5: warning: unused variable 'x'\n" + "x" * (LOG_HEAD + LOG_TAIL + 10)
+    kept = _bounded(text)
+    assert kept.startswith("src/a.c:3:5: warning") and "characters omitted" in kept
+
+
+def _commit_table(repo: Path, platform_toml: str) -> None:
+    (repo / "docs").mkdir(parents=True)
+    git(repo.parent, "init", "-q", str(repo))
+    (repo / "docs/features-app.md").write_text(TABLE)
+    (repo / "cerberus.toml").write_text(platform_toml)
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+
+
+def test_ios_bundles_are_per_run(tmp_path):
+    repo = tmp_path / "app"
+    _commit_table(repo, '[project]\nplatform = "ios"\nfeatures = "docs/features-app.md"\n\n'
+                  '[ios]\nproject = "Lexi.xcodeproj"\nscheme = "Lexi"\n'
+                  'destination = "platform=iOS Simulator,name=iPhone 17"\n')
+    runs = set()
+    for _ in range(2):
+        code, out = verify(repo, "verify", "--group", "scan", "--dry-run", "--base", "HEAD")
+        m = re.search(r"-resultBundlePath (\S+)/unit\.xcresult", out)
+        assert m and "/runs/" in m.group(1), out
+        runs.add(m.group(1))
+        import time; time.sleep(1.1)
+    assert len(runs) == 2, "each run writes its own bundles"
+
+
+def test_zephyr_coverage_uses_valid_gcovr_format(tmp_path):
+    repo = tmp_path / "fw"
+    _commit_table(repo, '[project]\nplatform = "zephyr"\nfeatures = "docs/features-app.md"\n\n'
+                  '[zephyr]\nzephyr_base = "/opt/zephyr"\nboards = ["apollo510_evb"]\napp = "app"\n')
+    code, out = verify(repo, "verify", "--all", "--dry-run", "--base", "HEAD")
+    assert "--coverage-tool gcovr --coverage-formats xml" in out, out
+    assert "--coverage-formats lcov" not in out and "gcovr --coverage-formats html,lcov" not in out
+
+
+def test_cobertura_reader(tmp_path):
+    xml = tmp_path / "coverage.xml"
+    xml.write_text('<?xml version="1.0"?><coverage><packages><package><classes>'
+                   '<class filename="src/a.c"><lines><line number="3" hits="1"/><line number="4" hits="0"/>'
+                   '</lines></class></classes></package></packages></coverage>')
+    hits = cov.read_cobertura(xml, tmp_path, [tmp_path])
+    assert hits["src/a.c"][3] > 0 and hits["src/a.c"][4] == 0

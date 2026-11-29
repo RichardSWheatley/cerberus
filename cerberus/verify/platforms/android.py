@@ -15,7 +15,8 @@ from pathlib import Path
 from .. import coverage as cov
 from ..engine import FAILED, Gate, Outcome, Step
 from ..features import TestRef
-from .common import Context, collect_failures, coverage_gate, nothing, static_gate, warning_check
+from .. import results as res
+from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check, warning_check
 
 GRADLE_FAIL = r"^(\S+ > .+?) FAILED$"
 WARNING = r"^(?:w: (file://\S+?\.kt):(\d+):\d+ (.+)|(/\S+?\.java):(\d+): warning: (.+))$"
@@ -43,13 +44,28 @@ def _gradle(a: dict, root: Path, args: list[str]) -> Step:
     return Step([exe, "--console=plain", "--continue"] + args, cwd=root)
 
 
+def _result_dirs(a: dict, root: Path, tests: list[TestRef]) -> list[Path]:
+    mods = {(_split(t, a["module"])[0]) for t in tests} or {a["module"]}
+    dirs = []
+    for m in mods:
+        base = root / m / "build" if m else root / "build"
+        dirs += [base / "test-results", base / "outputs" / "androidTest-results"]
+    return dirs
+
+
+def _check(a: dict, root: Path, tests: list[TestRef]):
+    names = [_split(t, a["module"])[1] for t in tests]
+    return test_check(names, lambda o: res.junit_dir(_result_dirs(a, root, tests)))
+
+
 def _unit_steps(a: dict, root: Path, tests: list[TestRef], with_cov: bool) -> list[Step]:
     t = _tasks(a)
     by_module: dict[str, list[str]] = {}
     for ref in tests:
         mod, name = _split(ref, a["module"])
         by_module.setdefault(mod, []).append(name)
-    steps = []
+    # old JUnit XML must not answer for this run
+    steps = [Step(["rm", "-rf", *map(str, _result_dirs(a, root, tests))])]
     for mod, names in by_module.items():
         task = t["unit"] if mod == a["module"] else f":{mod}:test{a['variant']}UnitTest"
         args = [task, "--rerun"]
@@ -59,6 +75,10 @@ def _unit_steps(a: dict, root: Path, tests: list[TestRef], with_cov: bool) -> li
     if with_cov and a["coverage_task"]:
         steps.append(_gradle(a, root, [a["coverage_task"]]))
     return steps
+
+
+def _instr_steps(a: dict, root: Path, tests: list[TestRef]) -> list[Step]:
+    return [Step(["rm", "-rf", *map(str, _result_dirs(a, root, tests))]), _instr_step(a, root, tests)]
 
 
 def _instr_step(a: dict, root: Path, tests: list[TestRef]) -> Step:
@@ -94,13 +114,13 @@ def plan(ctx: Context) -> list[Gate]:
 
     unit, integ = ctx.tests("unit"), ctx.tests("integration")
     g4 = Gate(4, "Unit tests", "Each function does what it claims", requires=(tool,),
-              check=collect_failures(GRADLE_FAIL))
+              check=_check(a, root, unit))
     g4.steps = _unit_steps(a, root, unit, with_cov=True) if unit else []
     g4.skip_reason = "" if unit else nothing("unit")
     gates.append(g4)
 
     g5 = Gate(5, "Integration tests", "Storage, network and lifecycle work together", requires=(tool,),
-              check=collect_failures(GRADLE_FAIL))
+              check=_check(a, root, integ))
     g5.steps = _unit_steps(a, root, integ, with_cov=True) if integ else []
     g5.skip_reason = "" if integ else nothing("integration")
     gates.append(g5)
@@ -120,8 +140,8 @@ def plan(ctx: Context) -> list[Gate]:
 
     ui = ctx.tests("ui")
     g6 = Gate(6, "UI and feature tests", "A person can do the thing", requires=(tool, "adb"),
-              check=collect_failures(GRADLE_FAIL))
-    g6.steps = [_instr_step(a, root, ui)] if ui else []
+              check=_check(a, root, ui))
+    g6.steps = _instr_steps(a, root, ui) if ui else []
     g6.skip_reason = "" if ui else nothing("ui")
     gates.append(g6)
 
@@ -148,9 +168,9 @@ def plan(ctx: Context) -> list[Gate]:
     reg_unit = ctx.regression_tests("unit", "integration")
     reg_ui = ctx.regression_tests("ui")
     g9 = Gate(9, "Regression and accessibility", "Past bugs stay fixed", requires=(tool,),
-              check=collect_failures(GRADLE_FAIL))
+              check=_check(a, root, reg_unit + reg_ui))
     g9.steps = (_unit_steps(a, root, reg_unit, with_cov=False) if reg_unit else []) + \
-        ([_instr_step(a, root, reg_ui)] if reg_ui else [])
+        (_instr_steps(a, root, reg_ui) if reg_ui else [])
     g9.skip_reason = "" if g9.steps else "no features in the 'regression' group"
     gates.append(g9)
 
@@ -195,8 +215,17 @@ def compare_benchmarks(current: Path, baseline: Path, tolerance: float, o: Outco
     return o
 
 
+def outcomes(ctx: Context, root: Path, log: str, tests: list[TestRef]) -> dict[str, str]:
+    return res.junit_dir(_result_dirs(ctx.cfg.section("android"), root, tests))
+
+
 def single_test_steps(ctx: Context, root: Path, tests: list[TestRef]) -> list[Step]:
     a = ctx.cfg.section("android")
     unit = [t for t in tests if t.kind != "ui"]
     ui = [t for t in tests if t.kind == "ui"]
-    return (_unit_steps(a, root, unit, with_cov=False) if unit else []) + ([_instr_step(a, root, ui)] if ui else [])
+    return (_unit_steps(a, root, unit, with_cov=False) if unit else []) + (_instr_steps(a, root, ui) if ui else [])
+
+
+def result_name(ctx: Context, t: TestRef) -> str:
+    """The name a test has in JUnit results (the module prefix dropped)."""
+    return _split(t, ctx.cfg.section("android")["module"])[1]

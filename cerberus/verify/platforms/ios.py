@@ -12,10 +12,15 @@ from pathlib import Path
 from .. import coverage as cov
 from ..engine import Gate, Step
 from ..features import TestRef
-from .common import Context, collect_failures, coverage_gate, nothing, static_gate, warning_check
+from .. import results as res
+from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check, warning_check
 
 XC_FAIL = r"(?:Test Case '-\[(\S+ \S+)\]' failed|✘ Test (\S+?\(\)) .*?failed|Test case '(\S+)' failed)"
 WARNING = r"^(/\S+?\.(?:swift|m|mm|h|c|cpp)):(\d+):\d+: warning: (.+)$"
+
+
+def _tests_check(tests: list[TestRef]):
+    return test_check([t.name for t in tests], lambda o: res.xcode(o.log))
 
 
 def _fail_check():
@@ -52,7 +57,8 @@ def _test(i: dict, root: Path, bundle: Path, tests: list[TestRef], extra=(), des
 
 def plan(ctx: Context) -> list[Gate]:
     i = ctx.cfg.section("ios")
-    root, out = ctx.root, ctx.cfg.output
+    root = ctx.root
+    out = ctx.out("xcresults")     # this run's own bundles; never mixed with an earlier run
     exts = tuple(i["coverage_exts"])
     gates: list[Gate] = []
     if not i["scheme"]:
@@ -73,13 +79,13 @@ def plan(ctx: Context) -> list[Gate]:
     gates.append(static_gate(ctx, exts))
 
     unit, integ = ctx.tests("unit"), ctx.tests("integration")
-    g4 = Gate(4, "Unit tests", "Each function does what it claims", requires=("xcodebuild",), check=_fail_check())
+    g4 = Gate(4, "Unit tests", "Each function does what it claims", requires=("xcodebuild",), check=_tests_check(unit))
     g4.steps = _test(i, root, out / "unit.xcresult", unit, ["-enableCodeCoverage", "YES"]) if unit else []
     g4.skip_reason = "" if unit else nothing("unit")
     gates.append(g4)
 
     g5 = Gate(5, "Integration tests", "Storage, sync and network work together", requires=("xcodebuild",),
-              check=_fail_check())
+              check=_tests_check(integ))
     g5.steps = _test(i, root, out / "integration.xcresult", integ, ["-enableCodeCoverage", "YES"]) if integ else []
     g5.skip_reason = "" if integ else nothing("integration")
     gates.append(g5)
@@ -104,7 +110,7 @@ def plan(ctx: Context) -> list[Gate]:
     gates.append(gc)
 
     ui = ctx.tests("ui")
-    g6 = Gate(6, "UI and feature tests", "A person can do the thing", requires=("xcodebuild",), check=_fail_check())
+    g6 = Gate(6, "UI and feature tests", "A person can do the thing", requires=("xcodebuild",), check=_tests_check(ui))
     dests = i.get("ui_destinations") or [i["destination"]]
     if ui:
         for n, d in enumerate(dests):
@@ -115,7 +121,7 @@ def plan(ctx: Context) -> list[Gate]:
 
     san = unit + [t for t in integ if t not in unit]
     g7 = Gate(7, "Runtime safety", "No races, memory errors or undefined behaviour", requires=("xcodebuild",),
-              check=_fail_check())
+              check=_tests_check(unit + [t for t in integ if t not in unit]))
     if san:
         g7.steps = _test(i, root, out / "tsan.xcresult", san, ["-enableThreadSanitizer", "YES"]) + \
             _test(i, root, out / "asan.xcresult", san,
@@ -126,14 +132,14 @@ def plan(ctx: Context) -> list[Gate]:
 
     perf = ctx.tests("perf")
     g8 = Gate(8, "Performance", "It stays fast at real sizes (Xcode baselines)", requires=("xcodebuild",),
-              check=_fail_check())
+              check=_tests_check(perf))
     g8.steps = _test(i, root, out / "perf.xcresult", perf, ["-configuration", "Release"]) if perf else []
     g8.skip_reason = "" if perf else nothing("perf")
     gates.append(g8)
 
     reg = ctx.regression_tests("unit", "integration", "ui")
     g9 = Gate(9, "Regression and accessibility", "Past bugs stay fixed", requires=("xcodebuild",),
-              check=_fail_check())
+              check=_tests_check(reg))
     g9.steps = _test(i, root, out / "regression.xcresult", reg) if reg else []
     g9.skip_reason = "" if reg else "no features in the 'regression' group"
     gates.append(g9)
@@ -146,6 +152,10 @@ def plan(ctx: Context) -> list[Gate]:
         gm.skip_reason = "set [ios] muter = true (needs Muter and muter.conf.yml)"
     gates.append(gm)
     return gates
+
+
+def outcomes(ctx: Context, root: Path, log: str, tests: list[TestRef]) -> dict[str, str]:
+    return res.xcode(log)
 
 
 def single_test_steps(ctx: Context, root: Path, tests: list[TestRef]) -> list[Step]:

@@ -23,6 +23,12 @@ class Context:
     all_features: list[Feature]
     changed: dict[str, set[int]] = field(default_factory=dict)   # path -> lines
     everything: bool = False                                      # --all
+    run_dir: Path | None = None    # this run's own output; results are never read from older runs
+
+    def out(self, name: str) -> Path:
+        base = self.run_dir or self.cfg.output
+        base.mkdir(parents=True, exist_ok=True)
+        return base / name
 
     def tests(self, *kinds: str) -> list[TestRef]:
         return tests_of(self.selection, kinds)
@@ -62,7 +68,7 @@ def static_gate(ctx: Context, exts: tuple[str, ...], head1_exts: tuple[str, ...]
         gate.skip_reason = "nothing selected: no changed source files"
         return gate
 
-    out_json = ctx.cfg.output / "static.json"
+    out_json = ctx.out("static.json")
     if rules:
         gate.requires = (engine,)
         argv = [engine, "scan", "--metrics=off", "--quiet", "--json", "-o", str(out_json)]
@@ -76,7 +82,7 @@ def static_gate(ctx: Context, exts: tuple[str, ...], head1_exts: tuple[str, ...]
                    if ".git" not in p.parts and "build" not in p.parts and "cerberus-out" not in p.parts)
         if c_files:
             gate.steps.append(Step([sys.executable, "-m", "cerberus.cli", "scan", *c_files,
-                                    "--output-dir", str(ctx.cfg.output / "head1")], cwd=ctx.root))
+                                    "--output-dir", str(ctx.out("head1"))], cwd=ctx.root))
 
     if not gate.steps:
         gate.skip_reason = "no rule directories in [static] rules" + \
@@ -172,5 +178,32 @@ def warning_check(ctx: Context, pattern: str, exts: tuple[str, ...]) -> Callable
             o.status, o.detail = FAILED, f"{len(found)} warning(s){scope}"
         else:
             o.detail = f"no warnings{scope}"
+        return o
+    return check
+
+
+def test_check(requested: list[str], outcomes: Callable[[Outcome], dict[str, str]]) -> Callable[[Gate, Outcome], Outcome]:
+    """Post-run check for a test gate: every requested test must have run, and each
+    failure is named. A requested test that never ran fails the gate, so a typo or a
+    deleted test can't pass by silence."""
+    from .. import results as res
+
+    def check(g: Gate, o: Outcome) -> Outcome:
+        try:
+            got = outcomes(o)
+        except (OSError, ValueError) as e:
+            got = {}
+            o.findings.append(f"cerberus: couldn't read test results: {e}")
+        found, missing = res.match(requested, got)
+        failed = [n for n, s in found.items() if s == res.FAILED]
+        o.findings = [f"{n}: test failed" for n in failed] + [f"{n}: test not found (never ran)" for n in missing]
+        if missing:
+            o.status = FAILED
+            o.detail = f"{len(missing)} requested test(s) never ran: {', '.join(missing)}"
+        elif failed:
+            o.status = FAILED
+            o.detail = f"{len(failed)} test(s) failed: {', '.join(failed)}"
+        elif o.status != FAILED:
+            o.detail = f"{len(found)} test(s) passed"
         return o
     return check

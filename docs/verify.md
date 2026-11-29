@@ -204,7 +204,7 @@ hardware_map = "hardware-map.yml"
 | C | CMake, CTest, GCC or Clang, gcov |
 | Zephyr | west, Twister, the Zephyr SDK; Renode for emulation; boards for device runs |
 
-Python 3.11 or later runs CERBERUS itself.
+Python 3.9 or later runs CERBERUS itself. On 3.9 and 3.10, `cerberus verify` also needs `pip install tomli` to read `cerberus.toml` (3.11 has it built in).
 
 ## How it's tested
 

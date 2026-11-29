@@ -12,6 +12,7 @@ Exit status is 1 if any gate failed, 2 for a usage or config error.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import re
 import subprocess
 import sys
@@ -46,26 +47,36 @@ def _platform(cfg):
     return name, PLATFORMS[name]
 
 
-def _changed(cfg, root: Path, base: str, section: dict) -> dict[str, set[int]]:
-    ok = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", base],
-                        capture_output=True).returncode == 0
-    if not ok:
-        return {}
+def _resolve(root: Path, rev: str) -> bool:
+    return subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", rev + "^{commit}"],
+                          capture_output=True).returncode == 0
+
+
+def _changed(root: Path, base: str, section: dict) -> dict[str, set[int]]:
     exts = tuple(section.get("coverage_exts", [])) + (".h", ".hpp", ".kt", ".java", ".swift")
     return cov.changed_lines(root, base, exts)
 
 
-def _features_touching(all_features, changed: dict[str, set[int]]) -> list:
-    """Features whose test names or ids appear in a changed path, plus regression.
-    Without a source map this is a heuristic, so it errs toward running more."""
-    chosen = []
-    paths = " ".join(changed).lower()
-    for f in all_features:
-        words = {f.id.lower()} | {g.lower() for g in f.groups} | \
-            {re.split(r"[/:.]", t.name)[-1].lower() for t in f.tests}
-        if any(w and w in paths for w in words) or "regression" in f.groups:
-            chosen.append(f)
-    return chosen or list(all_features)
+def _features_touching(all_features, changed: dict[str, set[int]]) -> tuple[list, list[str]]:
+    """Features whose id, groups or test names appear in a changed path. A changed
+    file that maps to no feature means the map can't say what it affects, so every
+    feature is selected. Returns (features, unmapped files)."""
+    def words(f):
+        return {w for w in ({f.id.lower()} | {g.lower() for g in f.groups} |
+                            {re.split(r"[/:.]", t.name)[-1].lower() for t in f.tests}) if len(w) > 2}
+    chosen, unmapped = [], []
+    for path in changed:
+        p = path.lower()
+        hits = [f for f in all_features if any(w in p for w in words(f))]
+        if not hits:
+            unmapped.append(path)
+        for f in hits:
+            if f not in chosen:
+                chosen.append(f)
+    if unmapped or not changed:
+        return list(all_features), unmapped
+    chosen += [f for f in all_features if "regression" in f.groups and f not in chosen]
+    return chosen, unmapped
 
 
 def _feature_gate(selection) -> engine.Gate:
@@ -96,10 +107,23 @@ def cmd_verify(args) -> int:
         print(f"cerberus: feature list: {e}", file=sys.stderr)
         return 2
     section = cfg.section(name)
-    changed = _changed(cfg, root, args.base or cfg.base, section)
 
+    # Validate inputs before anything runs.
+    base = args.base or cfg.base
+    if not _resolve(root, base):
+        print(f"cerberus: base revision {base!r} doesn't exist in {root}. "
+              f"Pass --base <commit> or set [project] base.", file=sys.stderr)
+        return 2
+    changed = _changed(root, base, section)
+
+    notes: list[str] = []
     if args.changed:
-        selection, label = _features_touching(all_features, changed), "groups touched by this change"
+        selection, unmapped = _features_touching(all_features, changed)
+        label = "features touched by this change"
+        if unmapped:
+            label = "all features (some changed files map to no feature)"
+            notes.append("Changed files no feature claims, so every feature was selected: " +
+                         ", ".join(unmapped[:10]) + (" ..." if len(unmapped) > 10 else ""))
     else:
         if not (args.feature or args.group or args.all):
             print("cerberus: pick --feature, --group, --all or --changed", file=sys.stderr)
@@ -113,20 +137,32 @@ def cmd_verify(args) -> int:
             [f"feature {i}" for i in args.feature or []] + [f"group {g}" for g in args.group or []])
 
     cfg.output.mkdir(parents=True, exist_ok=True)
+    run_dir = cfg.output / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     ctx = common.Context(cfg=cfg, root=root, selection=selection, all_features=all_features,
-                         changed=changed, everything=args.all)
+                         changed=changed, everything=args.all, run_dir=run_dir)
     gates = [_feature_gate(selection)] + plat.plan(ctx)
-    wanted = set(args.gates.split(",")) if args.gates else None
-    skip = cfg.skip | set(args.skip.split(",") if args.skip else [])
+
+    known = {g.key for g in gates} | {str(g.num) for g in gates}
+    wanted = {x.strip() for x in args.gates.split(",") if x.strip()} if args.gates else None
+    skip = {str(x) for x in cfg.skip} | ({x.strip() for x in args.skip.split(",") if x.strip()} if args.skip else set())
+    unknown = sorted((wanted or set()) - known) + sorted(skip - known)
+    if unknown:
+        print(f"cerberus: unknown gate(s): {', '.join(unknown)}. Known: {', '.join(sorted(known, key=str))}",
+              file=sys.stderr)
+        return 2
     for g in gates:
-        if (wanted and g.key not in wanted and str(g.num) not in wanted) or g.key in skip:
+        if (wanted and g.key not in wanted and str(g.num) not in wanted) or g.key in skip or str(g.num) in skip:
             g.skip_reason = "not requested" if wanted else "skipped in cerberus.toml or --skip"
             g.required = False
 
+    for n in notes:
+        print(f"cerberus: note: {n}", file=sys.stderr)
     results = engine.run(gates, strict=args.strict, dry_run=args.dry_run,
                          progress=lambda s: print(f"cerberus: {s}", file=sys.stderr))
-    md = report.markdown(results, selection, label, feat.unproven(selection), [])
+    md = report.markdown(results, selection, label, feat.unproven(selection), [],
+                         dry_run=args.dry_run, notes=notes)
     path = report.write(cfg.output, md, results)
+    report.write(run_dir, md, results)
     for line in report.ide_lines(results):
         print(line)
     if args.dry_run:
@@ -135,15 +171,42 @@ def cmd_verify(args) -> int:
                 print(f"# gate {r.gate.key}: {r.gate.name}\n{r.outcome.log}")
             elif r.outcome.detail != "dry run":
                 print(f"# gate {r.gate.key}: {r.gate.name}: skipped ({r.outcome.detail})")
-    print(f"cerberus: report {path}", file=sys.stderr)
+    verdict = report.verdict(results, args.dry_run)
+    print(f"cerberus: {verdict}. Report: {path}", file=sys.stderr)
     for r in results:
         print(f"  {r.gate.key:>3}. {r.gate.name:<28} {r.outcome.status:<7} {r.outcome.detail}", file=sys.stderr)
-    return 1 if engine.failed(results) else 0
+    if engine.failed(results):
+        return 1
+    if verdict == "NOTHING RAN" and args.strict:
+        return 1
+    return 0
+
+
+def _run_tests_in(plat, ctx, wt: Path, tests, log_path: Path) -> tuple[str, dict[str, str], list[str]]:
+    """Build and run the tests in a worktree. Returns (state, {test: outcome}, missing),
+    where state is 'built' or 'build failed'."""
+    steps = plat.single_test_steps(ctx, wt, tests)
+    log: list[str] = []
+    state = "built"
+    for n, s in enumerate(steps):
+        s.cwd = s.cwd if s.cwd else wt
+        code = engine.run_step(s, log)
+        if code not in s.ok_codes and n < len(steps) - 1:
+            state = "build failed"
+            break
+    log_path.write_text("\n".join(log))
+    if state != "built":
+        return state, {}, []
+    from . import results as res
+    name_of = getattr(plat, "result_name", lambda c, t: t.name)
+    names = [name_of(ctx, t) for t in tests]
+    found, missing = res.match(names, plat.outcomes(ctx, wt, "\n".join(log), tests))
+    return state, found, missing
 
 
 def cmd_verify_fix(args) -> int:
-    """Bug-first rule: the fix's tests must fail on the commit before the fix and
-    pass on the fix."""
+    """Bug-first rule: every named test must exist; at least one must fail its
+    assertions on the commit before the fix, and all must pass on the fix."""
     root = _repo_root(Path(args.root).resolve())
     cfg = config_mod.load(root)
     name, plat = _platform(cfg)
@@ -157,6 +220,9 @@ def cmd_verify_fix(args) -> int:
     if not tests:
         print("cerberus: the selected features have no tests", file=sys.stderr)
         return 2
+    if not _resolve(root, args.fix):
+        print(f"cerberus: commit {args.fix!r} doesn't exist", file=sys.stderr)
+        return 2
     section = cfg.section(name)
     test_rx = re.compile(section.get("test_exclude") or r"(^|/)tests?/")
     support_rx = re.compile(TEST_SUPPORT.get(name, r"$^"))
@@ -168,9 +234,9 @@ def cmd_verify_fix(args) -> int:
     ctx = common.Context(cfg=cfg, root=root, selection=chosen, all_features=all_features)
     cfg.output.mkdir(parents=True, exist_ok=True)
 
-    results: dict[str, str] = {}
+    runs: dict[str, tuple[str, dict[str, str], list[str]]] = {}
     with tempfile.TemporaryDirectory(prefix="cerberus-fix-") as tmp:
-        for label, rev in (("before", f"{fix}^"), ("after", fix)):
+        for label, rev in (("after", fix), ("before", f"{fix}^")):
             wt = Path(tmp) / label
             subprocess.run(["git", "-C", str(root), "worktree", "add", "--detach", str(wt), rev],
                            capture_output=True, check=True)
@@ -181,34 +247,44 @@ def cmd_verify_fix(args) -> int:
                     if present:
                         subprocess.run(["git", "-C", str(wt), "checkout", fix, "--"] + present,
                                        capture_output=True, check=True)
-                steps = plat.single_test_steps(ctx, wt, tests)
-                log: list[str] = []
-                results[label] = "passed"
-                for n, s in enumerate(steps):
-                    s.cwd = s.cwd if s.cwd else wt
-                    code = engine.run_step(s, log)
-                    if code not in s.ok_codes:
-                        results[label] = "tests failed" if n == len(steps) - 1 else "build failed"
-                        break
-                (cfg.output / f"verify-fix-{label}.log").write_text("\n".join(log))
+                runs[label] = _run_tests_in(plat, ctx, wt, tests, cfg.output / f"verify-fix-{label}.log")
             finally:
                 subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(wt)],
                                capture_output=True)
+
+    def show(label):
+        state, found, missing = runs[label]
+        if state != "built":
+            return state
+        parts = [f"{t} {s}" for t, s in found.items()] + [f"{t} NOT FOUND" for t in missing]
+        return "; ".join(parts)
     print(f"fix commit:   {fix[:10]}")
     print(f"taken from the fix into the pre-fix code: {', '.join(test_files) or 'nothing'}")
-    print(f"before fix:   {results['before']}")
-    print(f"after fix:    {results['after']}")
-    ok = results["before"] == "tests failed" and results["after"] == "passed"
-    if results["before"] == "passed":
-        print("bug-first rule: NOT met - the tests pass on the buggy code, so they don't catch the bug")
-    elif results["before"] == "build failed":
+    print(f"before fix:   {show('before')}")
+    print(f"after fix:    {show('after')}")
+
+    a_state, a_found, a_missing = runs["after"]
+    b_state, b_found, b_missing = runs["before"]
+    if a_state != "built" or a_missing:
+        print("bug-first rule: NOT proven - on the fix, " +
+              ("the code doesn't build" if a_state != "built" else f"these tests don't exist: {', '.join(a_missing)}"))
+        return 1
+    if any(s != "passed" for s in a_found.values()):
+        print("bug-first rule: NOT met - the tests fail on the fix")
+        return 1
+    if b_state != "built":
         print("bug-first rule: NOT proven - the pre-fix code doesn't build with the fix's tests "
               f"(see {cfg.output / 'verify-fix-before.log'})")
-    elif results["after"] != "passed":
-        print("bug-first rule: NOT met - the tests fail on the fix")
-    else:
-        print("bug-first rule: met - the tests fail before the fix and pass after it")
-    return 0 if ok else 1
+        return 1
+    if b_missing:
+        print(f"bug-first rule: NOT proven - these tests didn't run before the fix: {', '.join(b_missing)}")
+        return 1
+    failed_before = [t for t, s in b_found.items() if s == "failed"]
+    if not failed_before:
+        print("bug-first rule: NOT met - the tests pass on the buggy code, so they don't catch the bug")
+        return 1
+    print(f"bug-first rule: met - {', '.join(failed_before)} failed before the fix and passed after it")
+    return 0
 
 
 def add_parsers(sub) -> None:

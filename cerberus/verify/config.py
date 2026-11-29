@@ -10,7 +10,6 @@ Everything else has defaults; see docs/verify.md for every key.
 """
 from __future__ import annotations
 
-import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -85,7 +84,21 @@ class Config:
         return {str(s) for s in self.section("gates")["skip"]}
 
 
+def _toml():
+    """tomllib on Python 3.11+, the tomli package before that."""
+    try:
+        import tomllib
+        return tomllib
+    except ModuleNotFoundError:
+        try:
+            import tomli
+            return tomli
+        except ModuleNotFoundError:
+            raise SystemExit("cerberus: reading cerberus.toml needs Python 3.11+, or `pip install tomli` "
+                             "on Python 3.9 and 3.10")
+
+
 def load(root: Path) -> Config:
     path = root / "cerberus.toml"
-    data = tomllib.loads(path.read_text()) if path.exists() else {}
+    data = _toml().loads(path.read_text()) if path.exists() else {}
     return Config(root=root, data=data)

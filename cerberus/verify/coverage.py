@@ -132,3 +132,25 @@ def uncovered(changed: dict[str, set[int]], hits: Hits) -> dict[str, list[int]]:
         if bad:
             missing[path] = bad
     return missing
+
+
+def read_cobertura(path: Path, repo: Path, roots: list[Path] | None = None) -> Hits:
+    """Cobertura XML (gcovr --xml, Twister --coverage-formats xml). File names are
+    relative to the report's <source> roots; each is resolved against them so paths
+    line up with the repo's own."""
+    hits: Hits = {}
+    root = ET.parse(path).getroot()
+    sources = [Path(s.text.strip()) for s in root.iter("source") if s.text and s.text.strip()]
+    sources += list(roots or [])
+    for cls in root.iter("class"):
+        fname = cls.get("filename", "")
+        full = Path(fname)
+        if not full.is_absolute():
+            for s in sources:
+                if (s / fname).exists():
+                    full = s / fname
+                    break
+        rel = _norm(str(full), repo)
+        for ln in cls.iter("line"):
+            _merge(hits, rel, int(ln.get("number")), int(ln.get("hits", "0")))
+    return hits

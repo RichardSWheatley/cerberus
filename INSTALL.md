@@ -13,7 +13,7 @@ A three-headed C static analysis pipeline:
 
 ## 1. Requirements
 
-- Python 3.9+
+- Python 3.9+ (on 3.9 and 3.10, `pip install tomli` for `cerberus verify`)
 - `gcc` (for Head 3 Unity test compilation)
 - An API key for your chosen LLM provider (Head 2/3 only — Head 1 needs none)
 - `git` (to clone Unity framework)

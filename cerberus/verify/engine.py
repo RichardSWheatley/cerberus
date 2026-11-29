@@ -87,10 +87,21 @@ def run_step(step: Step, log_lines: list[str]) -> int:
     except subprocess.TimeoutExpired:
         log_lines.append(f"timed out after {step.timeout}s")
         return 124
-    log_lines.append(proc.stdout[-20000:])
+    log_lines.append(_bounded(proc.stdout))
     if proc.stderr:
-        log_lines.append(proc.stderr[-20000:])
+        log_lines.append(_bounded(proc.stderr))
     return proc.returncode
+
+
+LOG_HEAD, LOG_TAIL = 2_000_000, 6_000_000
+
+
+def _bounded(text: str) -> str:
+    """The whole output, unless it is enormous; then the first 2 MB and the last 6 MB.
+    Compiler warnings near the start of a long build must not be cut off."""
+    if len(text) <= LOG_HEAD + LOG_TAIL:
+        return text
+    return text[:LOG_HEAD] + f"\n... [{len(text) - LOG_HEAD - LOG_TAIL} characters omitted] ...\n" + text[-LOG_TAIL:]
 
 
 def run_gate(gate: Gate, dry_run: bool = False) -> Outcome:

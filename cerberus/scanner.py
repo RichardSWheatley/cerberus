@@ -637,7 +637,7 @@ PATTERNS: List[Dict[str, Any]] = [
     },
     {
         "id": "API-MEMCMP-TIMING",
-        "regex": r'\bmemcmp\s*\([^)]*(?:password|secret|key|token|hash|digest|hmac|auth)',
+        "regex": r'\bmemcmp\s*\([^)]*(?:\b\w*(?:passw(?:or)?d|passphrase|secret|token|hmac|digest|signature|credential|nonce|pin_?code|api_?key|priv(?:ate)?_?key|secret_?key|session_?key|auth_?(?:key|tag|code|token)|mac_?tag)\w*\b)',
         "category": "security", "severity": "high",
         "title": "memcmp() on security-sensitive data (timing side-channel)",
         "cwe": "CWE-208", "cert_c": None,
@@ -646,7 +646,7 @@ PATTERNS: List[Dict[str, Any]] = [
     },
     {
         "id": "API-STRCMP-TIMING",
-        "regex": r'\bstrcmp\s*\([^)]*(?:password|secret|key|token|hash|digest|hmac|auth)',
+        "regex": r'\bstrcmp\s*\([^)]*(?:\b\w*(?:passw(?:or)?d|passphrase|secret|token|hmac|digest|signature|credential|nonce|pin_?code|api_?key|priv(?:ate)?_?key|secret_?key|session_?key|auth_?(?:key|tag|code|token)|mac_?tag)\w*\b)',
         "category": "security", "severity": "high",
         "title": "strcmp() on security-sensitive data (timing side-channel)",
         "cwe": "CWE-208", "cert_c": None,

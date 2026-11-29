@@ -1,24 +1,26 @@
 name: CERBERUS
 
+# Make "CERBERUS verdict" the required check. It fails if any job below failed,
+# so a failed assertion, a scan block or a broken self-test can't merge.
+
 on:
+  push:
+    branches: [main]
   pull_request:
-    paths:
-      - '**.c'
-      - '**.h'
   schedule:
-    # Biweekly KB update — every other Monday at 06:00 UTC
+    # Knowledge base update on the 1st and 15th at 06:00 UTC
     - cron: '0 6 1,15 * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Run mode'
+        description: 'pr: changed files since HEAD~1. full: every C file. kb-update: refresh the knowledge base.'
         required: true
         default: 'pr'
         type: choice
         options:
           - pr
-          - kb-update
           - full
+          - kb-update
 
 permissions:
   contents: read
@@ -32,139 +34,153 @@ env:
   UNITY_PATH: ${{ github.workspace }}/unity
 
 jobs:
-  # ── Fast gate: deterministic scan only (no API calls) ──────────
-  scan:
-    name: Deterministic Scan
+  # ── CERBERUS's own tests, on the oldest and a current Python ────
+  selftest:
+    name: Self-test (Python ${{ matrix.python }})
+    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'kb-update')
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test tools
+        run: |
+          pip install pytest semgrep
+          if python -c 'import sys; sys.exit(sys.version_info >= (3, 11))'; then pip install tomli; fi
+          sudo apt-get update && sudo apt-get install -y cmake gcc
+      - name: Run tests
+        run: python -m pytest -q tests
+
+  # ── Which C files this run covers ───────────────────────────────
+  files:
+    name: Select files
+    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'kb-update')
+    runs-on: ubuntu-latest
     outputs:
-      has_critical: ${{ steps.scan.outputs.has_critical }}
-      changed_files: ${{ steps.files.outputs.files }}
+      files: ${{ steps.files.outputs.files }}
+      has_c: ${{ steps.files.outputs.has_c }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: List changed C files
+        id: files
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          ALL=""
+          case "$EVENT" in
+            pull_request) RANGE="origin/$BASE_REF...HEAD" ;;
+            push)
+              if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then ALL=1; RANGE=""
+              else RANGE="$BEFORE..$SHA"; fi ;;
+            workflow_dispatch)
+              if [ "$MODE" = "full" ]; then ALL=1; RANGE=""; else RANGE="HEAD~1..HEAD"; fi ;;
+            *) ALL=1; RANGE="" ;;
+          esac
+          if [ -n "$ALL" ]; then
+            FILES=$(git ls-files -- '*.c' '*.h' ':!:tests/fixtures/**' | tr '\n' ' ')
+          else
+            FILES=$(git diff --name-only --diff-filter=d "$RANGE" -- '*.c' '*.h' ':!:tests/fixtures/**' | tr '\n' ' ')
+          fi
+          echo "files=$FILES" >> "$GITHUB_OUTPUT"
+          if [ -n "${FILES// /}" ]; then echo "has_c=true" >> "$GITHUB_OUTPUT"; else echo "has_c=false" >> "$GITHUB_OUTPUT"; fi
+          echo "C files: ${FILES:-none}"
 
+  # ── Fast gate: deterministic scan (no API calls) ────────────────
+  scan:
+    name: Deterministic scan
+    needs: files
+    if: needs.files.outputs.has_c == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-
-      - name: Get changed C files
-        id: files
-        run: |
-          FILES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- '*.c' '*.h' | tr '\n' ' ')
-          echo "files=$FILES" >> "$GITHUB_OUTPUT"
-          echo "Changed files: $FILES"
-
+          python-version: '3.12'
       - name: Run deterministic scan
-        id: scan
-        run: |
-          python -m cerberus.cli scan ${{ steps.files.outputs.files }} \
-            --output-dir scan_output
-          echo "has_critical=false" >> "$GITHUB_OUTPUT"
-        continue-on-error: true
-
-      - name: Check for critical findings
-        if: steps.scan.outcome == 'failure'
-        run: echo "has_critical=true" >> "$GITHUB_OUTPUT"
-
+        # Exit 1 = request changes, 2 = block. Either fails this job.
+        run: python -m cerberus.cli scan ${{ needs.files.outputs.files }} --output-dir scan_output
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: scan-results
           path: scan_output/
 
-  # ── Full analysis: AI + Unity tests ────────────────────────────
+  # ── Full analysis: AI + Unity tests ─────────────────────────────
   analyze:
-    name: AI Analysis + Unity Tests
+    name: AI analysis + Unity tests
+    needs: files
+    if: needs.files.outputs.has_c == 'true'
     runs-on: ubuntu-latest
-    needs: scan
-    if: github.event_name == 'pull_request'
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-
+          python-version: '3.12'
+      - name: Check model credentials
+        run: |
+          if [ -z "$CERBERUS_LLM_API_KEY" ]; then
+            echo "::error::Set the CERBERUS_LLM_API_KEY secret; without it Heads 2 and 3 can't run, so nothing is proven."
+            exit 1
+          fi
       - name: Install dependencies
         run: |
           pip install anthropic   # swap for openai/google-generativeai per CERBERUS_LLM_PROVIDER
           sudo apt-get update && sudo apt-get install -y gcc
-
-      - name: Setup Unity test framework
-        run: |
-          if [ ! -d "unity" ]; then
-            git clone --depth 1 https://github.com/ThrowTheSwitch/Unity.git unity
-          fi
-
+      - name: Set up Unity
+        run: git clone --depth 1 https://github.com/ThrowTheSwitch/Unity.git unity
       - name: Restore knowledge base
         uses: actions/cache@v4
         with:
           path: .cerberus-kb*
           key: cerberus-kb-${{ github.run_id }}
           restore-keys: cerberus-kb-
-
-      - name: Run full analysis pipeline
+      - name: Run full analysis
+        # The verdict combines the model with Head 3's evidence: a failed assertion
+        # blocks (exit 2); a compile error or zero tests requests changes (exit 1).
         run: |
-          python -m cerberus.cli pr \
-            --unity-dir unity/src \
-            --output-dir analysis_output \
-            --test-dir test_output
-        continue-on-error: true
-
+          python -m cerberus.cli analyze ${{ needs.files.outputs.files }} \
+            --unity-dir unity/src --output-dir analysis_output --test-dir test_output
       - name: Post PR comment
-        if: always()
+        if: always() && github.event_name == 'pull_request'
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            const glob = require('glob');
-            const files = fs.readdirSync('analysis_output')
-              .filter(f => f.endsWith('_pr_comment.md'));
-
+            if (!fs.existsSync('analysis_output')) return;
+            const files = fs.readdirSync('analysis_output').filter(f => f.endsWith('_pr_comment.md'));
             let body = '';
-            for (const f of files) {
-              body += fs.readFileSync(`analysis_output/${f}`, 'utf8') + '\n\n';
-            }
-
-            if (body.trim()) {
-              // Find existing comment to update
-              const { data: comments } = await github.rest.issues.listComments({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.issue.number,
+            for (const f of files) body += fs.readFileSync(`analysis_output/${f}`, 'utf8') + '\n\n';
+            if (!body.trim()) return;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number,
+            });
+            const existing = comments.find(c => c.user.type === 'Bot' && c.body.includes('CERBERUS'));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id, body,
               });
-              const existing = comments.find(c =>
-                c.user.type === 'Bot' && c.body.includes('CERBERUS')
-              );
-
-              if (existing) {
-                await github.rest.issues.updateComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  comment_id: existing.id,
-                  body: body,
-                });
-              } else {
-                await github.rest.issues.createComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: context.issue.number,
-                  body: body,
-                });
-              }
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body,
+              });
             }
-
       - name: Upload SARIF
-        if: always()
+        if: always() && hashFiles('analysis_output/*.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: analysis_output/
-        continue-on-error: true
-
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -173,37 +189,55 @@ jobs:
             analysis_output/
             test_output/
 
-  # ── Biweekly KB update (cron or manual) ────────────────────────
-  kb-update:
-    name: Knowledge Base Update
+  # ── The one check to require ────────────────────────────────────
+  verdict:
+    name: CERBERUS verdict
+    needs: [selftest, files, scan, analyze]
+    if: always() && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'kb-update')
     runs-on: ubuntu-latest
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'kb-update')
+    steps:
+      - name: Enforce
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS"
+          python3 - <<'EOF'
+          import json, os, sys
+          needs = json.loads(os.environ["RESULTS"])
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] in ("failure", "cancelled")}
+          for k, v in needs.items():
+              print(f"{k}: {v['result']}")
+          if bad:
+              print("CERBERUS verdict: FAILED")
+              sys.exit(1)
+          print("CERBERUS verdict: PASSED")
+          EOF
+
+  # ── Knowledge base update (cron or manual) ──────────────────────
+  kb-update:
+    name: Knowledge base update
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'kb-update')
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-
+          python-version: '3.12'
       - name: Install dependencies
         run: pip install anthropic   # swap per CERBERUS_LLM_PROVIDER
-
       - name: Restore previous KB
         uses: actions/cache@v4
         with:
           path: .cerberus-kb*
           key: cerberus-kb-${{ github.run_id }}
           restore-keys: cerberus-kb-
-
       - name: Update knowledge base
         run: python -m cerberus.cli kb-update
-
       - name: Save updated KB
         uses: actions/cache/save@v4
         with:
           path: .cerberus-kb*
           key: cerberus-kb-${{ github.run_id }}
-
       - uses: actions/upload-artifact@v4
         with:
           name: knowledge-base

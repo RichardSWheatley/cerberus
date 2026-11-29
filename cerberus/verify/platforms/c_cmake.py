@@ -8,7 +8,8 @@ from pathlib import Path
 from .. import coverage as cov
 from ..engine import FAILED, Gate, Outcome, Step
 from ..features import TestRef
-from .common import Context, collect_failures, coverage_gate, nothing, static_gate
+from .. import results as res
+from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check
 
 CTEST_FAIL = r"^\s*\d+\s*-\s*(\S+)\s+\((?:Failed|SEGFAULT|Subprocess aborted|Timeout|Not Run|Exception)"
 
@@ -24,6 +25,10 @@ def _configure(src: Path, build: Path, flags: str, btype: str, extra: list[str])
         args += [f"-DCMAKE_C_FLAGS={flags}", f"-DCMAKE_CXX_FLAGS={flags}",
                  f"-DCMAKE_EXE_LINKER_FLAGS={flags}"]
     return [Step(args + extra), Step(["cmake", "--build", str(build), "--parallel"])]
+
+
+def _ctest_check(tests: list[TestRef]):
+    return test_check([t.name for t in tests], lambda o: res.ctest(o.log))
 
 
 def _ctest(build: Path, tests: list[TestRef], env: dict | None = None) -> Step:
@@ -78,7 +83,7 @@ def plan(ctx: Context) -> list[Gate]:
     clean_gcda = Step(["find", str(cov_dir), "-name", "*.gcda", "-delete"], ok_codes=(0, 1))
     unit = ctx.tests("unit")
     g4 = Gate(4, "Unit tests", "Each function does what it claims", requires=("cmake", "ctest"),
-              check=collect_failures(CTEST_FAIL))
+              check=_ctest_check(unit))
     if unit:
         g4.steps = built + [clean_gcda, _ctest(cov_dir, unit)]
     else:
@@ -87,9 +92,10 @@ def plan(ctx: Context) -> list[Gate]:
 
     integ = ctx.tests("integration")
     g5 = Gate(5, "Integration tests", "Pieces work together", requires=("cmake", "ctest"),
-              check=collect_failures(CTEST_FAIL))
+              check=_ctest_check(integ))
     if integ:
-        g5.steps = ([] if unit else built) + [_ctest(cov_dir, integ)]
+        # coverage data from earlier runs is cleared by whichever test gate runs first
+        g5.steps = ([] if unit else built + [clean_gcda]) + [_ctest(cov_dir, integ)]
     else:
         g5.skip_reason = nothing("integration")
     gates.append(g5)
@@ -122,7 +128,7 @@ def plan(ctx: Context) -> list[Gate]:
     # 7 Runtime safety: same tests under sanitizers
     san_tests = unit + [t for t in integ if t not in unit]
     g7 = Gate(7, "Runtime safety", "No memory errors or undefined behaviour", requires=("cmake", "ctest"),
-              check=collect_failures(CTEST_FAIL))
+              check=_ctest_check(unit + [t for t in integ if t not in unit]))
     if san_tests:
         san_dir = out / "sanitizers"
         flags = f"-fsanitize={c['sanitizers']} -fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1"
@@ -140,7 +146,7 @@ def plan(ctx: Context) -> list[Gate]:
     # 8 Performance: perf tests in the release build (they assert their own budgets)
     perf = ctx.tests("perf")
     g8 = Gate(8, "Performance", "It stays within its budgets", requires=("ctest",),
-              check=collect_failures(CTEST_FAIL))
+              check=_ctest_check(perf))
     if perf:
         g8.steps = [_ctest(out / "release", perf)]
     else:
@@ -149,7 +155,7 @@ def plan(ctx: Context) -> list[Gate]:
 
     # 9 Regression: every proven-bug test, whatever the selection
     reg = ctx.regression_tests("unit", "integration")
-    g9 = Gate(9, "Regression", "Past bugs stay fixed", requires=("ctest",), check=collect_failures(CTEST_FAIL))
+    g9 = Gate(9, "Regression", "Past bugs stay fixed", requires=("ctest",), check=_ctest_check(reg))
     if reg:
         g9.steps = [_ctest(out / "release", reg)]
     else:
@@ -165,6 +171,10 @@ def plan(ctx: Context) -> list[Gate]:
         gm.skip_reason = "set [c] mull_test_binary to a Mull-instrumented test binary"
     gates.append(gm)
     return gates
+
+
+def outcomes(ctx: Context, root: Path, log: str, tests: list[TestRef]) -> dict[str, str]:
+    return res.ctest(log)
 
 
 def single_test_steps(ctx: Context, root: Path, tests: list[TestRef]) -> list[Step]:

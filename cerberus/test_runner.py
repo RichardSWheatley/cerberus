@@ -16,6 +16,8 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")   # colour codes, if a build enables UNITY_OUTPUT_COLOR
+
 UNITY_OUTPUT_RE = re.compile(
     r'^(?P<file>[^:]+):(?P<line>\d+):(?P<test>\w+):(?P<result>PASS|FAIL|IGNORE)(?::(?P<msg>.+))?$'
 )
@@ -92,9 +94,9 @@ def compile_tests(
         cmd.extend(extra_cflags)
 
     # Add common defines for test builds
+    # No UNITY_OUTPUT_COLOR: colour codes break result parsing.
     cmd.extend([
         "-DUNITY_INCLUDE_DOUBLE",
-        "-DUNITY_OUTPUT_COLOR",
     ])
 
     result = subprocess.run(
@@ -135,7 +137,7 @@ def run_tests(binary: str = "./test_runner", timeout: int = 30) -> RunSummary:
             returncode=-1,
         )
 
-    output = result.stdout + result.stderr
+    output = ANSI_RE.sub("", result.stdout + result.stderr)
     summary = RunSummary(returncode=result.returncode)
 
     for line in output.splitlines():

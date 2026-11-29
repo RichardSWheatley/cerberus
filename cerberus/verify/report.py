@@ -10,11 +10,29 @@ from .features import Feature
 ICON = {PASSED: "PASS", FAILED: "FAIL", SKIPPED: "SKIP"}
 
 
+def verdict(results: list[RunResult], dry_run: bool = False) -> str:
+    """PASSED only when something ran, nothing failed and it wasn't a dry run."""
+    if dry_run:
+        return "PLANNED"
+    if any(r.outcome.status == FAILED for r in results):
+        return "FAILED"
+    if not any(r.outcome.status == PASSED for r in results):
+        return "NOTHING RAN"
+    return "PASSED"
+
+
 def markdown(results: list[RunResult], selection: list[Feature], label: str,
-             unproven: list[Feature], untagged: list[str]) -> str:
+             unproven: list[Feature], untagged: list[str], dry_run: bool = False,
+             notes: list[str] | None = None) -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    verdict = "FAILED" if any(r.outcome.status == FAILED for r in results) else "PASSED"
-    lines = [f"# CERBERUS verify: {verdict}", "",
+    verdict_text = verdict(results, dry_run)
+    lines = [f"# CERBERUS verify: {verdict_text}", ""]
+    if dry_run:
+        lines += ["Dry run: these are the commands each gate would run. Nothing was executed, "
+                  "so nothing has been verified.", ""]
+    for n in notes or []:
+        lines += [f"> {n}", ""]
+    lines += [
              f"- Selection: {label}", f"- Features: {', '.join(f.id for f in selection) or 'none'}",
              f"- Run: {now}", "",
              "| Gate | Result | Time | Detail |", "|---|---|---|---|"]

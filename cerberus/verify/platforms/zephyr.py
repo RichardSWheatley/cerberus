@@ -13,9 +13,14 @@ from pathlib import Path
 from .. import coverage as cov
 from ..engine import Gate, Step
 from ..features import TestRef
-from .common import Context, collect_failures, coverage_gate, nothing, static_gate
+from .. import results as res
+from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check
 
 TWISTER_FAIL = r"^(?:ERROR|INFO)\s+-\s+\S+\s+(\S+)\s+(?:FAILED|ERROR)"
+# Twister's gcovr backend writes Cobertura XML to <outdir>/coverage/coverage.xml.
+# (gcovr supports html, xml, csv, txt, coveralls and sonarqube; lcov output needs
+# --coverage-tool lcov.)
+COVERAGE_ARGS = ["--coverage", "--coverage-tool", "gcovr", "--coverage-formats", "xml"]
 
 
 def _base(z: dict) -> Path:
@@ -37,10 +42,14 @@ def _twister(z: dict, root: Path, out: Path, platforms: list[str], tests: list[T
     return Step(argv + _selectors(tests) + list(extra), cwd=root)
 
 
+def _check(tests: list[TestRef], outdir: Path):
+    return test_check([t.name for t in tests], lambda o: res.twister(outdir))
+
+
 def plan(ctx: Context) -> list[Gate]:
     z = ctx.cfg.section("zephyr")
     root = ctx.root
-    out = ctx.cfg.output / "twister"
+    out = ctx.out("twister")       # this run's own folder: results are never read from older runs
     exts = tuple(z["coverage_exts"])
     twister = str(_base(z) / "scripts" / "twister")
     gates: list[Gate] = []
@@ -64,27 +73,31 @@ def plan(ctx: Context) -> list[Gate]:
     unit, integ = ctx.tests("unit"), ctx.tests("integration")
     host = [z["unit_platform"]]
     g4 = Gate(4, "Unit tests", "Each function does what it claims", requires=(twister,),
-              check=collect_failures(TWISTER_FAIL))
+              check=_check(unit, out / "unit"))
     if unit:
         g4.steps = [_twister(z, root, out / "unit", host, unit,
-                             ["--coverage", "--coverage-tool", "gcovr", "--coverage-formats", "lcov"])]
+                             COVERAGE_ARGS)]
     else:
         g4.skip_reason = nothing("unit")
     gates.append(g4)
 
     g5 = Gate(5, "Integration tests", "Drivers and subsystems work together", requires=(twister,),
-              check=collect_failures(TWISTER_FAIL))
+              check=_check(integ, out / "integration"))
     if integ:
         g5.steps = [_twister(z, root, out / "integration", host, integ,
-                             ["--coverage", "--coverage-tool", "gcovr", "--coverage-formats", "lcov"])]
+                             COVERAGE_ARGS)]
     else:
         g5.skip_reason = nothing("integration")
     gates.append(g5)
 
+    zbase = _base(z)
+
     def lcov_hits() -> cov.Hits:
         hits: cov.Hits = {}
-        for info in list((out / "unit").rglob("*.info")) + list((out / "integration").rglob("*.info")):
-            for k, v in cov.read_lcov(info, root).items():
+        for xml in [out / "unit" / "coverage" / "coverage.xml", out / "integration" / "coverage" / "coverage.xml"]:
+            if not xml.exists():
+                continue
+            for k, v in cov.read_cobertura(xml, root, [root, zbase]).items():
                 for ln, n in v.items():
                     hits.setdefault(k, {})[ln] = hits.get(k, {}).get(ln, 0) + n
         return hits
@@ -109,7 +122,7 @@ def plan(ctx: Context) -> list[Gate]:
     # 7 Sanitizers on native_sim
     san = unit + [t for t in integ if t not in unit]
     g7 = Gate(7, "Runtime safety", "No memory errors or undefined behaviour", requires=(twister,),
-              check=collect_failures(TWISTER_FAIL))
+              check=_check(unit + [t for t in integ if t not in unit], out / "sanitizers"))
     if san:
         g7.steps = [_twister(z, root, out / "sanitizers", host, san, ["--enable-asan", "--enable-ubsan"])]
     else:
@@ -126,7 +139,7 @@ def plan(ctx: Context) -> list[Gate]:
     gates.append(g8)
 
     reg = ctx.regression_tests("unit", "integration")
-    g9 = Gate(9, "Regression", "Past bugs stay fixed", requires=(twister,), check=collect_failures(TWISTER_FAIL))
+    g9 = Gate(9, "Regression", "Past bugs stay fixed", requires=(twister,), check=_check(reg, out / "regression"))
     if reg:
         g9.steps = [_twister(z, root, out / "regression", host, reg)]
     else:
@@ -135,6 +148,10 @@ def plan(ctx: Context) -> list[Gate]:
     gates.append(Gate(10, "Mutation testing", "The tests fail when the code is wrong", key="mut",
                       required=False, skip_reason="Mull isn't wired into Twister builds yet"))
     return gates
+
+
+def outcomes(ctx: Context, root: Path, log: str, tests: list[TestRef]) -> dict[str, str]:
+    return res.twister(root / "twister-fix-check")
 
 
 def single_test_steps(ctx: Context, root: Path, tests: list[TestRef]) -> list[Step]:
