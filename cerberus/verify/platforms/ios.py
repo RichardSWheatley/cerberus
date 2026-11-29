@@ -65,14 +65,16 @@ def plan(ctx: Context) -> list[Gate]:
         return [Gate(1, "Build", "It compiles", skip_reason="set [ios] scheme in cerberus.toml", stop_on_fail=True)]
 
     g1 = Gate(1, "Build", "It compiles for every shipping configuration", requires=("xcodebuild",), stop_on_fail=True)
-    g1.steps = [Step(_base(i, root) + ["build", "-configuration", conf, "-destination", i["destination"]], cwd=root)
+    build_dest = i["build_destination"] or i["destination"]
+    g1.steps = [Step(_base(i, root) + ["build", "-configuration", conf, "-destination", build_dest]
+                     + list(i["build_settings"]), cwd=root)
                 for conf in i["configurations"]]
     gates.append(g1)
 
     flags = ["SWIFT_STRICT_CONCURRENCY=complete"] if i["strict_concurrency"] else []
     g2 = Gate(2, "Compiler checks", "Types and concurrency hold; no new warnings", requires=("xcodebuild",))
     g2.steps = [Step(_base(i, root) + ["clean", "build", "-configuration", "Debug",
-                                        "-destination", i["destination"]] + flags, cwd=root)]
+                                        "-destination", build_dest] + flags + list(i["build_settings"]), cwd=root)]
     g2.check = warning_check(ctx, WARNING, exts)
     gates.append(g2)
 

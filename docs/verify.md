@@ -18,6 +18,8 @@ python -m cerberus verify --group core --group regression
 python -m cerberus verify --all --strict          # before a release
 python -m cerberus verify --changed               # features touched since [project] base
 python -m cerberus verify --all --dry-run         # print every command, run nothing
+python -m cerberus verify --all --config ~/targets/lexi/cerberus.toml \
+    --destination 'platform=iOS Simulator,id=<UDID>'   # toml kept outside the project
 python -m cerberus verify-fix <fix-sha> --feature icloud-remove-mid-sync
 ```
 
@@ -115,6 +117,8 @@ on the fix, where they must pass. It reports one of:
 
 ## cerberus.toml
 
+A toml passed with `--config` can live outside the project, so nothing of CERBERUS goes into the app's repo. A relative `[project] features` is then read from beside that toml, and `~/` paths in `output`, `derived_data` and `build_dir` expand to the home folder.
+
 ### iOS
 
 ```toml
@@ -131,6 +135,8 @@ ui_destinations = ["platform=iOS Simulator,name=iPhone 17", "platform=iOS Simula
 configurations = ["Debug", "Release"]
 strict_concurrency = true
 muter = false
+build_destination = "generic/platform=iOS"   # gates 1 and 2 only; default is destination
+build_settings = ["CODE_SIGNING_ALLOWED=NO"] # extra NAME=value for gates 1 and 2
 
 [static]
 rules = ["cerberus-rules/swift"]

@@ -34,6 +34,8 @@ DEFAULTS = {
         "configurations": ["Debug", "Release"], "test_plan": "", "derived_data": "build/cerberus/DerivedData",
         "coverage_exts": [".swift", ".m", ".mm", ".c", ".cpp"], "test_exclude": r"(Tests|UITests)/",
         "strict_concurrency": True, "muter": False,
+        "build_settings": [],       # extra NAME=value for gates 1 and 2, e.g. CODE_SIGNING_ALLOWED=NO
+        "build_destination": "",    # gates 1 and 2; "" = destination. "generic/platform=iOS" builds with no simulator
     },
     "android": {
         "gradlew": "./gradlew", "module": "app", "variant": "Debug",
@@ -46,15 +48,21 @@ DEFAULTS = {
 }
 
 
+def _expand(v):
+    """`~/...` paths (output, derived_data, build_dir) expand to the home folder."""
+    return str(Path(v).expanduser()) if isinstance(v, str) and v.startswith("~") else v
+
+
 @dataclass
 class Config:
     root: Path
     data: dict = field(default_factory=dict)
+    config_dir: Path | None = None     # set when the toml lives outside the project (--config)
 
     def section(self, name: str) -> dict:
         merged = dict(DEFAULTS.get(name, {}))
         merged.update(self.data.get(name, {}))
-        return merged
+        return {k: _expand(v) for k, v in merged.items()}
 
     @property
     def platform(self) -> str:
@@ -64,7 +72,7 @@ class Config:
     def features_path(self) -> Path:
         p = self.section("project")["features"]
         if p:
-            return self.root / p
+            return (self.config_dir or self.root) / p
         found = sorted((self.root / "docs").glob("features-*.md"))
         if len(found) == 1:
             return found[0]
@@ -98,7 +106,15 @@ def _toml():
                              "on Python 3.9 and 3.10")
 
 
-def load(root: Path) -> Config:
+def load(root: Path, path: Path | None = None) -> Config:
+    """Read root/cerberus.toml, or `path` when given (`--config`): a config kept outside
+    the project it tests, so nothing of CERBERUS goes into that project's repo. Then a
+    relative [project] features is read from beside the toml."""
+    if path is not None:
+        path = Path(path).expanduser().resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"no config at {path}")
+        return Config(root=root, data=_toml().loads(path.read_text()), config_dir=path.parent)
     path = root / "cerberus.toml"
     data = _toml().loads(path.read_text()) if path.exists() else {}
     return Config(root=root, data=data)

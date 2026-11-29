@@ -417,3 +417,55 @@ def test_cobertura_reader(tmp_path):
                    '</lines></class></classes></package></packages></coverage>')
     hits = cov.read_cobertura(xml, tmp_path, [tmp_path])
     assert hits["src/a.c"][3] > 0 and hits["src/a.c"][4] == 0
+
+
+# ---------------------------------------------------------------- config kept outside the project (from cerberus-ios)
+
+def test_ios_config_outside_the_project(tmp_path):
+    """--config: the toml and feature list live outside the app's repo, output and
+    DerivedData go under ~, builds use a device destination and tests the given sim."""
+    repo = tmp_path / "app"
+    repo.mkdir()
+    git(tmp_path, "init", "-q", str(repo))
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+    cfgdir = tmp_path / "cerberus-ios" / "targets" / "lexi"
+    cfgdir.mkdir(parents=True)
+    (cfgdir / "features-lexi.md").write_text(TABLE)
+    (cfgdir / "cerberus.toml").write_text(
+        '[project]\nplatform = "ios"\nfeatures = "features-lexi.md"\n'
+        'output = "~/Caches/Lexi/cerberus-verify/report"\n\n'
+        '[ios]\nproject = "Lexi.xcodeproj"\nscheme = "Lexi"\n'
+        'derived_data = "~/Caches/Lexi/cerberus-verify/DerivedData"\n'
+        'build_destination = "generic/platform=iOS"\nbuild_settings = ["CODE_SIGNING_ALLOWED=NO"]\n')
+    home = tmp_path / "home"
+    env = dict(os.environ, PYTHONPATH=str(REPO), HOME=str(home))
+    p = subprocess.run([sys.executable, "-m", "cerberus.verify", "verify", "--group", "scan", "--dry-run",
+                        "--base", "HEAD", "--root", str(repo), "--config", str(cfgdir / "cerberus.toml"),
+                        "--destination", "platform=iOS Simulator,id=ABC-123"],
+                       capture_output=True, text=True, env=env, cwd=repo, timeout=600)
+    out = p.stdout + p.stderr
+    dd = str(home / "Caches/Lexi/cerberus-verify/DerivedData")
+    assert re.search(rf"-derivedDataPath {re.escape(dd)} build -configuration Release -destination generic/platform=iOS", out), out
+    assert "clean build -configuration Debug -destination generic/platform=iOS SWIFT_STRICT_CONCURRENCY=complete CODE_SIGNING_ALLOWED=NO" in out
+    assert "-configuration Release -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO" in out
+    assert re.search(r"test -destination 'platform=iOS Simulator,id=ABC-123' .*ShelfParserTests", out)
+    assert (home / "Caches/Lexi/cerberus-verify/report").is_dir()
+    assert not any(n not in (".git",) for n in os.listdir(repo)), os.listdir(repo)   # nothing written in the repo
+
+
+def test_missing_config_is_a_usage_error(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    git(tmp_path, "init", "-q", str(repo))
+    code, out = verify(repo, "verify", "--all", "--config", str(tmp_path / "nope.toml"))
+    assert code == 2 and "no config at" in out
+
+
+def test_checks_see_the_whole_output_not_its_tail():
+    """A warning printed before 100 kB of build output still reaches gate 2's check."""
+    from cerberus.verify import engine
+    from cerberus.verify.platforms.ios import WARNING
+    code = "print('/src/App.swift:12:5: warning: capture of non-Sendable'); print('x' * 100000)"
+    log = []
+    assert engine.run_step(engine.Step([sys.executable, "-c", code]), log) == 0
+    assert re.search(WARNING, "\n".join(log), re.M)

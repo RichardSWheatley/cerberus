@@ -47,6 +47,17 @@ def _platform(cfg):
     return name, PLATFORMS[name]
 
 
+def _load(args, root: Path):
+    try:
+        cfg = config_mod.load(root, getattr(args, "config", None))
+    except (OSError, ValueError) as e:
+        print(f"cerberus: config: {e}", file=sys.stderr)
+        raise SystemExit(2)
+    if getattr(args, "destination", None):
+        cfg.data.setdefault(cfg.platform, {})["destination"] = args.destination
+    return cfg
+
+
 def _resolve(root: Path, rev: str) -> bool:
     return subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", rev + "^{commit}"],
                           capture_output=True).returncode == 0
@@ -99,7 +110,7 @@ def _feature_gate(selection) -> engine.Gate:
 
 def cmd_verify(args) -> int:
     root = _repo_root(Path(args.root).resolve())
-    cfg = config_mod.load(root)
+    cfg = _load(args, root)
     name, plat = _platform(cfg)
     try:
         all_features = feat.load(cfg.features_path)
@@ -208,7 +219,7 @@ def cmd_verify_fix(args) -> int:
     """Bug-first rule: every named test must exist; at least one must fail its
     assertions on the commit before the fix, and all must pass on the fix."""
     root = _repo_root(Path(args.root).resolve())
-    cfg = config_mod.load(root)
+    cfg = _load(args, root)
     name, plat = _platform(cfg)
     all_features = feat.load(cfg.features_path)
     try:
@@ -299,6 +310,8 @@ def add_parsers(sub) -> None:
     v.add_argument("--strict", action="store_true", help="a required gate that can't run is a failure")
     v.add_argument("--dry-run", action="store_true", help="print commands without running them")
     v.add_argument("--root", default=".", help="project root (default: current directory)")
+    v.add_argument("--config", help="cerberus.toml kept outside the project (default: <root>/cerberus.toml)")
+    v.add_argument("--destination", help="xcodebuild test destination, e.g. 'platform=iOS Simulator,id=<UDID>'")
     v.set_defaults(func=cmd_verify)
 
     f = sub.add_parser("verify-fix", help="Check that a fix's tests fail before the fix and pass after it")
@@ -306,6 +319,8 @@ def add_parsers(sub) -> None:
     f.add_argument("--feature", action="append")
     f.add_argument("--group", action="append")
     f.add_argument("--root", default=".")
+    f.add_argument("--config", help="cerberus.toml kept outside the project")
+    f.add_argument("--destination", help="xcodebuild test destination")
     f.set_defaults(func=cmd_verify_fix)
 
 
