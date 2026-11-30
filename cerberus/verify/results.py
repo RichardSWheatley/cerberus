@@ -50,7 +50,12 @@ def junit_dir(paths: list[Path]) -> dict[str, str]:
 
 # XCTest:        Test Case '-[LexiTests.ShelfParserTests testParsesTitles]' passed (0.002 seconds).
 # Swift Testing: ✔ Test parsesTitles() passed after 0.001 seconds.  /  ✘ Test x() failed after ...
-_XCTEST = re.compile(r"Test Case '-\[(\w+)\.(\w+) (\w+)\]' (passed|failed)")
+# Serial: Test Case '-[LexiTests.ShelfTests testSort]' passed (0.001 seconds).
+# Parallel on a Mac: Test case '-[LexiTests.ShelfTests testSort]' passed on 'My Mac - xctest (1)' (...)
+_XCTEST = re.compile(r"Test [Cc]ase '-\[(\w+)\.(\w+) (\w+)\]' (passed|failed)")
+# Parallel on simulator clones prints no target:
+# Test case 'ShelfTests.testSort()' passed on 'Clone 1 of iPhone 17 - Lexi (54015)' (0.002 seconds)
+_XCTEST_PARALLEL = re.compile(r"Test case '(\w+)\.(\w+)\(\)' (passed|failed) on ")
 _SWIFT_TESTING = re.compile(r"[✔✘] Test (?:\"[^\"]*\" \()?(\w+)\(\)\)? (passed|failed)")
 _SWIFT_SUITE = re.compile(r"[✔✘] Suite (\w+) (passed|failed)")
 
@@ -66,6 +71,9 @@ def xcode(log: str) -> dict[str, str]:
         put(f"{target}/{cls}/{method}", status)
         put(f"{target}/{cls}", status)
         put(target, status)
+    for cls, method, status in _XCTEST_PARALLEL.findall(log):
+        put(f"{cls}/{method}", status)     # no target in this form; match() drops the target
+        put(cls, status)
     for suite, status in _SWIFT_SUITE.findall(log):
         put(suite, status)
     for fn, status in _SWIFT_TESTING.findall(log):
@@ -102,8 +110,9 @@ def match(requested: list[str], outcomes: dict[str, str]) -> tuple[dict[str, str
             found[name] = outcomes[name]
             continue
         tail = name.split("/")[-1]
+        untargeted = name.split("/", 1)[1] if name.count("/") >= 2 else ""   # Target/Class/method -> Class/method
         cands = [k for k, v in outcomes.items() if k.endswith("/" + name) or k.endswith("." + name)
-                 or (tail and k == tail)]
+                 or (tail and k == tail) or (untargeted and k == untargeted)]
         if cands:
             found[name] = FAILED if any(outcomes[c] == FAILED for c in cands) else PASSED
         else:

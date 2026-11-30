@@ -704,3 +704,155 @@ def test_c_builds_and_tests_name_their_configuration(tmp_path):
     assert builds and all(" --config " in l for l in builds), builds
     assert tests and all(" -C " in l for l in tests), tests
     assert any(" -C Release " in l for l in tests) and any(" -C Debug " in l for l in tests)
+
+
+# ---------------------------------------------------------------- Android, end to end with a stand-in Gradle
+#
+# FAKE_GRADLEW behaves like Gradle where it matters here: one JUnit XML file per
+# requested class (failing the classes in fail.txt, then exiting 1), JaCoCo XML when
+# the coverage task is named in the same invocation (covering the lines in
+# cover-<Class>.txt), and connectedAndroidTest results for -P...class=.
+
+FAKE_GRADLEW = r'''#!/usr/bin/env python3
+import os, sys, pathlib
+root = pathlib.Path(__file__).resolve().parent
+args = sys.argv[1:]
+fail = set((root / "fail.txt").read_text().split()) if (root / "fail.txt").exists() else set()
+classes = [args[i + 1] for i, a in enumerate(args) if a == "--tests"]
+instr = [a.split("=", 1)[1].split(",") for a in args if a.startswith("-Pandroid.testInstrumentationRunnerArguments.class=")]
+out = root / "app/build/test-results/testDebugUnitTest"
+if instr:
+    classes = instr[0]
+    out = root / "app/build/outputs/androidTest-results/connected"
+out.mkdir(parents=True, exist_ok=True)
+bad = False
+lines = set()
+for c in classes:
+    f = c in fail
+    bad |= f
+    body = '<failure message="expected 1"/>' if f else ""
+    (out / f"TEST-{c}.xml").write_text(f'<testsuite name="{c}"><testcase classname="{c}" name="works">{body}</testcase></testsuite>')
+    cov = root / f"cover-{c.split('.')[-1]}.txt"
+    if cov.exists():
+        lines |= set(cov.read_text().split())
+if "koverXmlReportDebug" in args and not bad:
+    x = root / "app/build/reports/kover/report.xml"
+    x.parent.mkdir(parents=True, exist_ok=True)
+    ls = "".join(f'<line nr="{n}" mi="0" ci="1"/>' for n in sorted(lines))
+    x.write_text(f'<report><package name="demo"><sourcefile name="Shelf.kt">{ls}</sourcefile></package></report>')
+print("BUILD FAILED" if bad else "BUILD SUCCESSFUL")
+sys.exit(1 if bad else 0)
+'''
+
+ANDROID_TOML = ('[project]\nplatform = "android"\nfeatures = "docs/features-app.md"\n\n'
+                '[android]\nmodule = "app"\ncoverage_task = "koverXmlReportDebug"\n'
+                'coverage_xml = "app/build/reports/kover/report.xml"\n')
+
+
+def _android_repo(tmp_path: Path, table: str) -> Path:
+    repo = tmp_path / "app"
+    (repo / "docs").mkdir(parents=True)
+    git(tmp_path, "init", "-q", str(repo))
+    (repo / "docs/features-app.md").write_text(HEAD + table + "\n")
+    (repo / "cerberus.toml").write_text(ANDROID_TOML)
+    gw = repo / "gradlew"
+    gw.write_text(FAKE_GRADLEW)
+    gw.chmod(0o755)
+    src = repo / "app/src/main/java/demo"
+    src.mkdir(parents=True)
+    (src / "Shelf.kt").write_text("package demo\nclass Shelf {\n  fun a() = 1\n  fun b() = 2\n}\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    return repo
+
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="the stand-in gradlew is a POSIX script")
+
+
+@posix_only
+def test_android_failing_test_is_named_not_build_failed(tmp_path):
+    repo = _android_repo(tmp_path, "| `sort` | g | sorts | unit:demo.ShelfTest |")
+    (repo / "fail.txt").write_text("demo.ShelfTest")
+    code, out = verify(repo, "verify", "--feature", "sort", "--gates", "4", "--base", "HEAD")
+    assert code == 1 and status(out, "4") == "failed", out
+    assert "demo.ShelfTest: error: [gate 4] test failed" in out, out
+    assert "never ran" not in out and "exited 1" not in out, out
+
+
+@posix_only
+def test_android_ui_only_regression_group_reads_ui_results(tmp_path):
+    repo = _android_repo(tmp_path, "| `old-bug` | regression | stays fixed | ui:demo.ScanFlowTest |")
+    code, out = verify(repo, "verify", "--all", "--gates", "9", "--base", "HEAD")
+    assert code == 0 and status(out, "9") == "passed", out
+
+
+@posix_only
+def test_android_coverage_merges_runs_and_ignores_old_reports(tmp_path):
+    repo = _android_repo(tmp_path, "| `a` | g | a | unit:demo.ATest |\n| `b` | g | b | integration:demo.BTest |")
+    (repo / "cover-ATest.txt").write_text("3")
+    (repo / "cover-BTest.txt").write_text("4")
+    edit(repo / "app/src/main/java/demo/Shelf.kt", "fun a() = 1", "fun a() = 10")
+    edit(repo / "app/src/main/java/demo/Shelf.kt", "fun b() = 2", "fun b() = 20")
+    code, out = verify(repo, "verify", "--all", "--gates", "4,5,cov", "--base", "HEAD")
+    assert status(out, "cov") == "passed", out          # line 3 from the unit run, 4 from the integration run
+    # a report left from an earlier run must not answer for a run that made none
+    (repo / "fail.txt").write_text("demo.ATest demo.BTest")   # failing tests: Gradle skips the report
+    old = repo / "app/build/reports/kover/report.xml"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text('<report><package name="demo"><sourcefile name="Shelf.kt"><line nr="3" mi="0" ci="1"/>'
+                   '<line nr="4" mi="0" ci="1"/></sourcefile></package></report>')
+    code, out = verify(repo, "verify", "--all", "--gates", "4,5,cov", "--base", "HEAD")
+    assert status(out, "cov") == "failed" and "no coverage report was produced in this run" in out, out
+
+
+@posix_only
+def test_android_verify_fix_sees_the_test_fail_before_the_fix(tmp_path):
+    """The pre-fix run fails its test (Gradle exits 1); that result must be collected."""
+    repo = _android_repo(tmp_path, "| `sort` | g | sorts | unit:demo.ShelfTest |")
+    (repo / "fail.txt").write_text("demo.ShelfTest")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "bug")
+    (repo / "fail.txt").unlink()
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fix")
+    code, out = verify(repo, "verify-fix", "HEAD", "--feature", "sort")
+    assert code == 0 and "bug-first rule: met" in out, out
+
+
+def test_verify_fix_counts_the_test_command_exit_code(tmp_path, monkeypatch):
+    """Passing lines in the log aren't a pass when the test command itself failed."""
+    from cerberus.verify import cli as vcli
+    repo = make_repo(tmp_path, "c_demo")
+    edit(repo / "src/shelf.c", "strcmp(s->titles[j - 1], key) > 0", "strcmp(s->titles[j - 1], key) >= 0")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "fix")
+    fake = {"after": ("built", {"shelf.sort": "passed"}, [], 65), "before": ("built", {"shelf.sort": "failed"}, [], 8)}
+    monkeypatch.setattr(vcli, "_run_tests_in", lambda plat, ctx, wt, tests, log: fake[log.name.split("-")[-1][:-4]])
+    monkeypatch.chdir(repo)
+    rc = vcli.main(["verify-fix", "HEAD", "--feature", "sort-shelf", "--root", str(repo)])
+    assert rc == 1
+
+
+def test_run_tests_in_reports_the_worst_exit_code(tmp_path):
+    from cerberus.verify import cli as vcli
+    from cerberus.verify.features import TestRef
+
+    class Plat:
+        def single_test_steps(self, ctx, wt, tests):
+            return [eng.Step([sys.executable, "-c", "pass"]), eng.Step([sys.executable, "-c", "raise SystemExit(65)"])]
+
+        def outcomes(self, ctx, wt, log, tests):
+            return {"T/C": "passed"}
+    state, found, missing, worst = vcli._run_tests_in(Plat(), None, tmp_path, [TestRef("unit", "T/C")], tmp_path / "l.log")
+    assert state == "built" and found == {"T/C": "passed"} and worst == 65
+
+
+def test_parallel_xctest_output_is_read():
+    from cerberus.verify import results as res
+    log = ("Test case 'ShelfTests.testSort()' passed on 'Clone 1 of iPhone 17 - Lexi (54015)' (0.002 seconds)\n"
+           "Test case 'ShelfTests.testNull()' failed on 'Clone 2 of iPhone 17 - Lexi (54016)' (0.003 seconds)\n"
+           "Test case '-[LexiTests.ParserTests testTitle]' passed on 'My Mac - xctest (1)' (0.001 seconds)\n")
+    found, missing = res.match(["LexiTests/ShelfTests/testSort", "LexiTests/ShelfTests/testNull",
+                                "LexiTests/ShelfTests", "LexiTests/ParserTests", "LexiTests/Nope"], res.xcode(log))
+    assert found == {"LexiTests/ShelfTests/testSort": "passed", "LexiTests/ShelfTests/testNull": "failed",
+                     "LexiTests/ShelfTests": "failed", "LexiTests/ParserTests": "passed"}
+    assert missing == ["LexiTests/Nope"]

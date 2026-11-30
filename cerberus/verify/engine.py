@@ -80,6 +80,19 @@ def delete_glob(root, pattern: str) -> Step:
                 label=f"delete {quote(pattern)} under {quote(str(root))}")
 
 
+_COPY_FILE = ("import shutil, sys, pathlib\n"
+              "src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+              "if src.is_file():\n"
+              "    dst.parent.mkdir(parents=True, exist_ok=True)\n"
+              "    shutil.copyfile(src, dst)\n")
+
+
+def copy_file(src, dst) -> Step:
+    """Copy one file if it exists (a missing one is left for the gate's check to report)."""
+    return Step([sys.executable, "-c", _COPY_FILE, str(src), str(dst)],
+                label=f"copy {quote(str(src))} to {quote(str(dst))}")
+
+
 def collect(dst, *srcs) -> Step:
     """Copy result folders into dst/<n>/ so a later run of the same task can't erase them."""
     ss = [str(s) for s in srcs]

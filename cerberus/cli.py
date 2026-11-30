@@ -90,6 +90,9 @@ def final_verdict(ai_verdict: str, test_summary, tests_expected: bool) -> tuple[
     elif test_summary.get("total", 0) == 0:
         reasons.append("Head 3 ran zero tests")
         floor = "request_changes"
+    elif test_summary.get("passed", 0) == 0:
+        reasons.append(f"all {test_summary['total']} Head 3 test(s) were ignored, so nothing was proven")
+        floor = "request_changes"
     elif test_summary.get("returncode", 0) not in (0, None):
         reasons.append(f"the test binary exited {test_summary['returncode']}")
         floor = "request_changes"
@@ -231,14 +234,15 @@ def run_analyze(filepath: str, args) -> dict:
                 ],
             }
         else:
-            print("[TRIAL ] Unity framework not found — skipping test execution")
+            print("[TRIAL ] Unity framework not found — no tests ran, so this can't be approved")
             print("      Set --unity-dir or UNITY_PATH, or run setup_unity.sh")
     else:
         print("[HEAD 3] Test generation skipped (--no-tests)")
         print("[TRIAL ] —")
 
     # ── Verdict: the model's call, never more lenient than Head 3's evidence ──
-    tests_expected = not args.no_tests and bool(args.unity_dir or find_unity_dir())
+    # Tests are expected unless --no-tests: a missing Unity means nothing was proven, not "skip"
+    tests_expected = not args.no_tests
     final, why = final_verdict(verdict, test_summary, tests_expected)
     if final != verdict:
         print(f"         → Verdict raised from {verdict.upper()} to {final.upper()}: {why}")

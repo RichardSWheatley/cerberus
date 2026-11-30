@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 from .. import coverage as cov
-from ..engine import FAILED, Gate, Outcome, Step, chunks, collect, remove
+from ..engine import FAILED, Gate, Outcome, Step, chunks, collect, copy_file, remove
 from ..features import TestRef
 from .. import results as res
 from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check, warning_check
@@ -70,28 +70,42 @@ def _check(a: dict, store: Path, tests: list[TestRef]):
     return test_check(names, lambda o: res.junit_dir([store]))
 
 
-def _unit_steps(a: dict, root: Path, tests: list[TestRef], with_cov: bool, store: Path) -> list[Step]:
+# Gradle exits 1 when a test fails. That is a result, not the end of the gate: the
+# run's JUnit XML still has to be collected so the check can name the failing test
+# (and verify-fix can see the test fail before the fix). A build that never ran the
+# tests also exits 1; the check then reports them as never run.
+TEST_OK = (0, 1)
+
+
+def _unit_steps(a: dict, root: Path, tests: list[TestRef], with_cov: bool, store: Path,
+                cov_store: Path | None = None) -> list[Step]:
     """One Gradle run per module, split further when the --tests list would make the
     command too long for Windows (cmd.exe stops at 8191 characters). Gradle clears a
-    task's results before each run, so every run's XML is copied into `store`."""
+    task's results before each run, so every run's XML is copied into `store`.
+    With coverage, the report task runs in the same Gradle invocation as the tests (a
+    separate one reruns the test task without the filter), and each run's report is
+    copied into `cov_store`, so the coverage gate merges every run of this verify and
+    never reads a report left over from an earlier one."""
     t = _tasks(a)
     by_module: dict[str, list[str]] = {}
     for ref in tests:
         mod, name = _split(ref, a["module"])
         by_module.setdefault(mod, []).append(name)
     dirs = _result_dirs(a, root, tests)
-    steps = [remove(store, *dirs)]     # old JUnit XML must not answer for this run
+    cov_task = a["coverage_task"] if with_cov else ""
+    cov_xml = root / a["coverage_xml"] if cov_task and a["coverage_xml"] else None
+    # old JUnit XML and an old coverage report must not answer for this run
+    steps = [remove(store, *dirs, *([cov_xml] if cov_xml else []))]
     runs = []
     for mod, names in by_module.items():
         task = t["unit"] if mod == a["module"] else f":{mod}:test{a['variant']}UnitTest"
         fixed = [_gradlew(a, root), "--console=plain", "--continue", task, "--rerun"]
         runs += [(task, sum(groups, [])) for groups in chunks(fixed, [["--tests", n] for n in names])]
-    # with several runs a failing one mustn't stop the rest; the result check fails the gate
-    ok = (0,) if len(runs) == 1 else (0, 1)
     for i, (task, args) in enumerate(runs):
-        steps += [_gradle(a, root, [task, "--rerun"] + args, ok_codes=ok), collect(store / f"run{i}", *dirs)]
-    if with_cov and a["coverage_task"]:
-        steps.append(_gradle(a, root, [a["coverage_task"]]))
+        steps += [_gradle(a, root, [task, "--rerun"] + args + ([cov_task] if cov_task else []), ok_codes=TEST_OK),
+                  collect(store / f"run{i}", *dirs)]
+        if cov_xml and cov_store is not None:
+            steps += [copy_file(cov_xml, cov_store / f"{store.name}-run{i}.xml"), remove(cov_xml)]
     return steps
 
 
@@ -101,11 +115,10 @@ def _instr_steps(a: dict, root: Path, tests: list[TestRef], store: Path) -> list
     prefix = "-Pandroid.testInstrumentationRunnerArguments.class="
     fixed = [_gradlew(a, root), "--console=plain", "--continue", _tasks(a)["instr"], prefix]
     runs = chunks(fixed, [[n + ","] for n in names])
-    ok = (0,) if len(runs) == 1 else (0, 1)
     steps = [remove(store, *dirs)]
     for i, groups in enumerate(runs):
         cls = ",".join(g[0][:-1] for g in groups)
-        steps += [_gradle(a, root, [_tasks(a)["instr"], prefix + cls], ok_codes=ok),
+        steps += [_gradle(a, root, [_tasks(a)["instr"], prefix + cls], ok_codes=TEST_OK),
                   collect(store / f"run{i}", *dirs)]
     return steps
 
@@ -139,13 +152,15 @@ def plan(ctx: Context) -> list[Gate]:
     unit, integ = ctx.tests("unit"), ctx.tests("integration")
     g4 = Gate(4, "Unit tests", "Each function does what it claims", requires=(tool,),
               check=_check(a, junit / "unit", unit))
-    g4.steps = _unit_steps(a, root, unit, with_cov=True, store=junit / "unit") if unit else []
+    cov_store = ctx.out("coverage")      # this run's Kover/JaCoCo reports, one per Gradle run
+    g4.steps = _unit_steps(a, root, unit, with_cov=True, store=junit / "unit", cov_store=cov_store) if unit else []
     g4.skip_reason = "" if unit else nothing("unit")
     gates.append(g4)
 
     g5 = Gate(5, "Integration tests", "Storage, network and lifecycle work together", requires=(tool,),
               check=_check(a, junit / "integration", integ))
-    g5.steps = _unit_steps(a, root, integ, with_cov=True, store=junit / "integration") if integ else []
+    g5.steps = _unit_steps(a, root, integ, with_cov=True, store=junit / "integration",
+                           cov_store=cov_store) if integ else []
     g5.skip_reason = "" if integ else nothing("integration")
     gates.append(g5)
 
@@ -154,7 +169,15 @@ def plan(ctx: Context) -> list[Gate]:
             raise ValueError("set [android] coverage_xml (Kover or JaCoCo XML report)")
         mod = a["module"]
         roots = [f"{mod}/{r}" if mod else r for r in a["source_roots"]]
-        return cov.read_jacoco(root / a["coverage_xml"], root, roots)
+        reports = sorted(cov_store.glob("*.xml")) if cov_store.exists() else []
+        if not reports:
+            raise ValueError(f"no coverage report was produced in this run ({a['coverage_task']} -> {a['coverage_xml']})")
+        hits: cov.Hits = {}
+        for xml in reports:           # unit and integration runs, and every split run, together
+            for path, lines in cov.read_jacoco(xml, root, roots).items():
+                for ln, n in lines.items():
+                    cov._merge(hits, path, ln, n)
+        return hits
     gc = coverage_gate(ctx, exts, a["test_exclude"], jacoco_hits)
     if not (unit or integ):
         gc.skip_reason = gc.skip_reason or "nothing selected: no unit or integration tests ran"
@@ -191,13 +214,13 @@ def plan(ctx: Context) -> list[Gate]:
 
     reg_unit = ctx.regression_tests("unit", "integration")
     reg_ui = ctx.regression_tests("ui")
+    # unit and UI regression tests are collected into separate folders; read both
+    # (a UI-only regression group has nothing in the unit folder)
+    reg_names = [_split(t, a["module"])[1] for t in reg_unit + reg_ui]
     g9 = Gate(9, "Regression and accessibility", "Past bugs stay fixed", requires=(tool,),
-              check=_check(a, junit / "regression", reg_unit + reg_ui))
+              check=test_check(reg_names, lambda o: res.junit_dir([junit / "regression", junit / "regression-ui"])))
     g9.steps = (_unit_steps(a, root, reg_unit, with_cov=False, store=junit / "regression") if reg_unit else []) + \
         (_instr_steps(a, root, reg_ui, store=junit / "regression-ui") if reg_ui else [])
-    if reg_unit and reg_ui:     # read both stores
-        names = [_split(t, a["module"])[1] for t in reg_unit + reg_ui]
-        g9.check = test_check(names, lambda o: res.junit_dir([junit / "regression", junit / "regression-ui"]))
     g9.skip_reason = "" if g9.steps else "no features in the 'regression' group"
     gates.append(g9)
 

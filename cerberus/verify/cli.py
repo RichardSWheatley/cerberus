@@ -193,26 +193,31 @@ def cmd_verify(args) -> int:
     return 0
 
 
-def _run_tests_in(plat, ctx, wt: Path, tests, log_path: Path) -> tuple[str, dict[str, str], list[str]]:
-    """Build and run the tests in a worktree. Returns (state, {test: outcome}, missing),
-    where state is 'built' or 'build failed'."""
+def _run_tests_in(plat, ctx, wt: Path, tests, log_path: Path) -> tuple[str, dict[str, str], list[str], int]:
+    """Build and run the tests in a worktree. Returns (state, {test: outcome}, missing,
+    worst exit code), where state is 'built' or 'build failed'. The exit code counts
+    too: a run whose log shows the tests passing but whose test command failed
+    (a crash after the tests, a failure the log parser didn't see) is not a pass."""
     steps = plat.single_test_steps(ctx, wt, tests)
     log: list[str] = []
     state = "built"
+    worst = 0
     for n, s in enumerate(steps):
         s.cwd = s.cwd if s.cwd else wt
         code = engine.run_step(s, log)
+        if code != 0 and worst == 0:
+            worst = code
         if code not in s.ok_codes and n < len(steps) - 1:
             state = "build failed"
             break
     log_path.write_text("\n".join(log), encoding="utf-8")
     if state != "built":
-        return state, {}, []
+        return state, {}, [], worst
     from . import results as res
     name_of = getattr(plat, "result_name", lambda c, t: t.name)
     names = [name_of(ctx, t) for t in tests]
     found, missing = res.match(names, plat.outcomes(ctx, wt, "\n".join(log), tests))
-    return state, found, missing
+    return state, found, missing, worst
 
 
 def cmd_verify_fix(args) -> int:
@@ -245,7 +250,7 @@ def cmd_verify_fix(args) -> int:
     ctx = common.Context(cfg=cfg, root=root, selection=chosen, all_features=all_features)
     cfg.output.mkdir(parents=True, exist_ok=True)
 
-    runs: dict[str, tuple[str, dict[str, str], list[str]]] = {}
+    runs: dict[str, tuple[str, dict[str, str], list[str], int]] = {}
     with tempfile.TemporaryDirectory(prefix="cerberus-fix-") as tmp:
         for label, rev in (("after", fix), ("before", f"{fix}^")):
             wt = Path(tmp) / label
@@ -264,7 +269,7 @@ def cmd_verify_fix(args) -> int:
                                capture_output=True)
 
     def show(label):
-        state, found, missing = runs[label]
+        state, found, missing, _ = runs[label]
         if state != "built":
             return state
         parts = [f"{t} {s}" for t, s in found.items()] + [f"{t} NOT FOUND" for t in missing]
@@ -274,14 +279,18 @@ def cmd_verify_fix(args) -> int:
     print(f"before fix:   {show('before')}")
     print(f"after fix:    {show('after')}")
 
-    a_state, a_found, a_missing = runs["after"]
-    b_state, b_found, b_missing = runs["before"]
+    a_state, a_found, a_missing, a_exit = runs["after"]
+    b_state, b_found, b_missing, _ = runs["before"]
     if a_state != "built" or a_missing:
         print("bug-first rule: NOT proven - on the fix, " +
               ("the code doesn't build" if a_state != "built" else f"these tests don't exist: {', '.join(a_missing)}"))
         return 1
     if any(s != "passed" for s in a_found.values()):
         print("bug-first rule: NOT met - the tests fail on the fix")
+        return 1
+    if a_exit != 0:
+        print(f"bug-first rule: NOT met - on the fix the test run exited {a_exit} although its log shows "
+              f"the tests passing (see {cfg.output / 'verify-fix-after.log'})")
         return 1
     if b_state != "built":
         print("bug-first rule: NOT proven - the pre-fix code doesn't build with the fix's tests "

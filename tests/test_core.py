@@ -50,6 +50,8 @@ int main(void) { UNITY_BEGIN(); RUN_TEST(test_adds); RUN_TEST(test_clamps); retu
 FAILING = PASSING.replace("TEST_ASSERT_EQUAL_INT(1000, clamp_add(900, 900))",
                           "TEST_ASSERT_EQUAL_INT(1800, clamp_add(900, 900))")
 NOT_COMPILING = PASSING.replace("void test_adds(void) {", "void test_adds(void) { undefined_symbol_xyz();")
+ALL_IGNORED = PASSING.replace("void test_adds(void) {", "void test_adds(void) { TEST_IGNORE();").replace(
+    "void test_clamps(void) {", "void test_clamps(void) { TEST_IGNORE();")
 ZERO_TESTS = """\
 #include "unity.h"
 void setUp(void) {}
@@ -68,7 +70,7 @@ def unity_dir(tmp_path_factory):
     return d / "u" / "src"
 
 
-def run_analyze(tmp_path: Path, unity_dir: Path, test_code: str, monkeypatch, ai_verdict="approve"):
+def run_analyze(tmp_path: Path, unity_dir, test_code: str, monkeypatch, ai_verdict="approve", no_tests=False):
     src = tmp_path / "clamp.c"
     src.write_text(SOURCE, encoding="utf-8")
     monkeypatch.setattr(cli, "run_ai_analysis", lambda *a, **k: {
@@ -78,8 +80,9 @@ def run_analyze(tmp_path: Path, unity_dir: Path, test_code: str, monkeypatch, ai
         Path(test_file).write_text(test_code, encoding="utf-8")
         return test_code
     monkeypatch.setattr(cli, "generate_unity_tests", fake_gen)
-    args = Namespace(files=[str(src)], no_tests=False, unity_dir=str(unity_dir), test_dir=str(tmp_path / "t"),
-                     output_dir=str(tmp_path / "out"), kb_dir=None, cflags=None, scan_only=False)
+    args = Namespace(files=[str(src)], no_tests=no_tests, unity_dir=str(unity_dir) if unity_dir else None,
+                     test_dir=str(tmp_path / "t"), output_dir=str(tmp_path / "out"), kb_dir=None, cflags=None,
+                     scan_only=False)
     result = cli.run_analyze(str(src), args)
     summary = json.loads((tmp_path / "out" / "clamp_summary.json").read_text(encoding="utf-8", errors="replace"))
     comment = (tmp_path / "out" / "clamp_pr_comment.md").read_text(encoding="utf-8", errors="replace")
@@ -92,6 +95,7 @@ def run_analyze(tmp_path: Path, unity_dir: Path, test_code: str, monkeypatch, ai
     ("failed assertion", FAILING, "block"),
     ("compile error", NOT_COMPILING, "request_changes"),
     ("zero tests", ZERO_TESTS, "request_changes"),
+    ("every test ignored", ALL_IGNORED, "request_changes"),
 ])
 def test_verdict_follows_test_evidence(tmp_path, unity_dir, monkeypatch, name, code, expected):
     result, summary, comment = run_analyze(tmp_path, unity_dir, code, monkeypatch)
@@ -204,3 +208,17 @@ def test_unity_lines_with_a_windows_drive():
                  "/work/test_clamp.c:5:test_adds:PASS"):
         m = UNITY_OUTPUT_RE.match(line)
         assert m and m.group("test") in ("test_adds", "test_clamps"), line
+
+
+def test_missing_unity_is_not_an_approval(tmp_path, monkeypatch):
+    """No Unity means Head 3 proved nothing: the model's approve must not stand."""
+    monkeypatch.setattr(cli, "find_unity_dir", lambda: None)
+    result, summary, _ = run_analyze(tmp_path, None, PASSING, monkeypatch)
+    assert result["verdict"] == "request_changes" and summary["verdict"] == "request_changes"
+
+
+def test_no_tests_flag_still_allows_approve(tmp_path, monkeypatch):
+    """--no-tests is the explicit way to skip Head 3; then the model decides."""
+    monkeypatch.setattr(cli, "find_unity_dir", lambda: None)
+    result, summary, _ = run_analyze(tmp_path, None, PASSING, monkeypatch, no_tests=True)
+    assert result["verdict"] == "approve"
