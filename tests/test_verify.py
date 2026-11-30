@@ -753,14 +753,14 @@ def _android_repo(tmp_path: Path, table: str) -> Path:
     repo = tmp_path / "app"
     (repo / "docs").mkdir(parents=True)
     git(tmp_path, "init", "-q", str(repo))
-    (repo / "docs/features-app.md").write_text(HEAD + table + "\n")
-    (repo / "cerberus.toml").write_text(ANDROID_TOML)
+    (repo / "docs/features-app.md").write_text(HEAD + table + "\n", encoding="utf-8")
+    (repo / "cerberus.toml").write_text(ANDROID_TOML, encoding="utf-8")
     gw = repo / "gradlew"
-    gw.write_text(FAKE_GRADLEW)
+    gw.write_text(FAKE_GRADLEW, encoding="utf-8")
     gw.chmod(0o755)
     src = repo / "app/src/main/java/demo"
     src.mkdir(parents=True)
-    (src / "Shelf.kt").write_text("package demo\nclass Shelf {\n  fun a() = 1\n  fun b() = 2\n}\n")
+    (src / "Shelf.kt").write_text("package demo\nclass Shelf {\n  fun a() = 1\n  fun b() = 2\n}\n", encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
     return repo
@@ -772,7 +772,7 @@ posix_only = pytest.mark.skipif(os.name == "nt", reason="the stand-in gradlew is
 @posix_only
 def test_android_failing_test_is_named_not_build_failed(tmp_path):
     repo = _android_repo(tmp_path, "| `sort` | g | sorts | unit:demo.ShelfTest |")
-    (repo / "fail.txt").write_text("demo.ShelfTest")
+    (repo / "fail.txt").write_text("demo.ShelfTest", encoding="utf-8")
     code, out = verify(repo, "verify", "--feature", "sort", "--gates", "4", "--base", "HEAD")
     assert code == 1 and status(out, "4") == "failed", out
     assert "demo.ShelfTest: error: [gate 4] test failed" in out, out
@@ -789,18 +789,18 @@ def test_android_ui_only_regression_group_reads_ui_results(tmp_path):
 @posix_only
 def test_android_coverage_merges_runs_and_ignores_old_reports(tmp_path):
     repo = _android_repo(tmp_path, "| `a` | g | a | unit:demo.ATest |\n| `b` | g | b | integration:demo.BTest |")
-    (repo / "cover-ATest.txt").write_text("3")
-    (repo / "cover-BTest.txt").write_text("4")
+    (repo / "cover-ATest.txt").write_text("3", encoding="utf-8")
+    (repo / "cover-BTest.txt").write_text("4", encoding="utf-8")
     edit(repo / "app/src/main/java/demo/Shelf.kt", "fun a() = 1", "fun a() = 10")
     edit(repo / "app/src/main/java/demo/Shelf.kt", "fun b() = 2", "fun b() = 20")
     code, out = verify(repo, "verify", "--all", "--gates", "4,5,cov", "--base", "HEAD")
     assert status(out, "cov") == "passed", out          # line 3 from the unit run, 4 from the integration run
     # a report left from an earlier run must not answer for a run that made none
-    (repo / "fail.txt").write_text("demo.ATest demo.BTest")   # failing tests: Gradle skips the report
+    (repo / "fail.txt").write_text("demo.ATest demo.BTest", encoding="utf-8")   # failing tests: Gradle skips the report
     old = repo / "app/build/reports/kover/report.xml"
     old.parent.mkdir(parents=True, exist_ok=True)
     old.write_text('<report><package name="demo"><sourcefile name="Shelf.kt"><line nr="3" mi="0" ci="1"/>'
-                   '<line nr="4" mi="0" ci="1"/></sourcefile></package></report>')
+                   '<line nr="4" mi="0" ci="1"/></sourcefile></package></report>', encoding="utf-8")
     code, out = verify(repo, "verify", "--all", "--gates", "4,5,cov", "--base", "HEAD")
     assert status(out, "cov") == "failed" and "no coverage report was produced in this run" in out, out
 
@@ -809,7 +809,7 @@ def test_android_coverage_merges_runs_and_ignores_old_reports(tmp_path):
 def test_android_verify_fix_sees_the_test_fail_before_the_fix(tmp_path):
     """The pre-fix run fails its test (Gradle exits 1); that result must be collected."""
     repo = _android_repo(tmp_path, "| `sort` | g | sorts | unit:demo.ShelfTest |")
-    (repo / "fail.txt").write_text("demo.ShelfTest")
+    (repo / "fail.txt").write_text("demo.ShelfTest", encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "bug")
     (repo / "fail.txt").unlink()
