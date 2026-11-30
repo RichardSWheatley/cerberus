@@ -2,7 +2,9 @@
 Unity, GoogleTest). Test names in the feature list are CTest test names."""
 from __future__ import annotations
 
+import os
 import re
+import shutil
 from pathlib import Path
 
 from .. import coverage as cov
@@ -29,17 +31,35 @@ def _configure(src: Path, build: Path, flags: str, btype: str, extra: list[str])
     if flags:
         args += [f"-DCMAKE_C_FLAGS={flags}", f"-DCMAKE_CXX_FLAGS={flags}",
                  f"-DCMAKE_EXE_LINKER_FLAGS={flags}"]
-    return [Step(args + extra), Step(["cmake", "--build", str(build), "--parallel"])]
+    # --config: multi-config generators (Visual Studio, Ninja Multi-Config) ignore CMAKE_BUILD_TYPE
+    return [Step(args + extra), Step(["cmake", "--build", str(build), "--parallel", "--config", btype])]
+
+
+def _generator(c: dict) -> list[str]:
+    """The CMake generator. These gates use GCC/Clang flags (-Wall, --coverage,
+    -fsanitize), which MSVC rejects, and CMake picks Visual Studio by default on
+    Windows. So on Windows, unless [c] generator, a -G in cmake_args or CMAKE_GENERATOR
+    says otherwise, use MinGW GCC (or Ninja with whatever cc/gcc is on PATH)."""
+    if c["generator"]:
+        return ["-G", c["generator"]]
+    if os.name != "nt" or "-G" in c["cmake_args"] or os.environ.get("CMAKE_GENERATOR"):
+        return []
+    if shutil.which("gcc") and shutil.which("mingw32-make"):
+        return ["-G", "MinGW Makefiles"]
+    if shutil.which("ninja") and (shutil.which("gcc") or shutil.which("clang")):
+        return ["-G", "Ninja"]
+    return []
 
 
 def _ctest_check(tests: list[TestRef]):
     return test_check([t.name for t in tests], lambda o: res.ctest(o.log))
 
 
-def _ctest(build: Path, tests: list[TestRef], env: dict | None = None) -> list[Step]:
+def _ctest(build: Path, tests: list[TestRef], env: dict | None = None, config: str = "Debug") -> list[Step]:
     """CTest runs, split when the -R regex would make the command too long for Windows.
     The result check reads every run's output from the gate log."""
-    fixed = ["ctest", "--test-dir", str(build), "--output-on-failure", "--no-tests=error", "-R", "^()$"]
+    # -C: a multi-config build has no tests without it ("Test not available without configuration")
+    fixed = ["ctest", "--test-dir", str(build), "-C", config, "--output-on-failure", "--no-tests=error", "-R", "^()$"]
     runs = chunks(fixed, [[re.escape(t.name) + "|"] for t in tests])
     ok = (0,) if len(runs) == 1 else (0, 8)      # 8: some tests failed; the check names them
     return [Step(fixed[:-1] + ["^(" + "|".join(g[0][:-1] for g in r) + ")$"], env=env or {}, ok_codes=ok)
@@ -51,7 +71,7 @@ def plan(ctx: Context) -> list[Gate]:
     root = ctx.root
     src = (root / c["source_dir"]).resolve()
     out = (root / c["build_dir"]).resolve()
-    extra = list(c["cmake_args"])
+    extra = _generator(c) + list(c["cmake_args"])
     exts = tuple(c["coverage_exts"])
     gates: list[Gate] = []
 
@@ -138,7 +158,10 @@ def plan(ctx: Context) -> list[Gate]:
     san_tests = unit + [t for t in integ if t not in unit]
     g7 = Gate(7, "Runtime safety", "No memory errors or undefined behaviour", requires=("cmake", "ctest"),
               check=_ctest_check(unit + [t for t in integ if t not in unit]))
-    if san_tests:
+    if san_tests and os.name == "nt" and not c["windows_sanitizers"]:
+        g7.skip_reason = ("MinGW GCC has no AddressSanitizer or UBSan; on Windows set [c] windows_sanitizers = true "
+                          "with a Clang toolchain that has them")
+    elif san_tests:
         san_dir = out / "sanitizers"
         flags = f"-fsanitize={c['sanitizers']} -fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1"
         env = {"ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
@@ -157,7 +180,7 @@ def plan(ctx: Context) -> list[Gate]:
     g8 = Gate(8, "Performance", "It stays within its budgets", requires=("ctest",),
               check=_ctest_check(perf))
     if perf:
-        g8.steps = _ctest(out / "release", perf)
+        g8.steps = _ctest(out / "release", perf, config="Release")
     else:
         g8.skip_reason = nothing("perf")
     gates.append(g8)
@@ -166,7 +189,7 @@ def plan(ctx: Context) -> list[Gate]:
     reg = ctx.regression_tests("unit", "integration")
     g9 = Gate(9, "Regression", "Past bugs stay fixed", requires=("ctest",), check=_ctest_check(reg))
     if reg:
-        g9.steps = _ctest(out / "release", reg)
+        g9.steps = _ctest(out / "release", reg, config="Release")
     else:
         g9.skip_reason = "no features in the 'regression' group"
     gates.append(g9)
@@ -189,4 +212,4 @@ def outcomes(ctx: Context, root: Path, log: str, tests: list[TestRef]) -> dict[s
 def single_test_steps(ctx: Context, root: Path, tests: list[TestRef]) -> list[Step]:
     c = ctx.cfg.section("c")
     build = root / c["build_dir"] / "fix-check"
-    return _configure(root / c["source_dir"], build, "", "Debug", list(c["cmake_args"])) + _ctest(build, tests)
+    return _configure(root / c["source_dir"], build, "", "Debug", _generator(c) + list(c["cmake_args"])) + _ctest(build, tests)

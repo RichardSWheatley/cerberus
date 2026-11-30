@@ -196,3 +196,11 @@ def test_scan_with_a_non_utf8_default_encoding(tmp_path):
     assert "Traceback" not in text and "Unicode" not in text, text
     for f in ("m_summary.json", "m_pr_comment.md", "m.sarif"):
         (out / f).read_text(encoding="utf-8")
+
+
+def test_unity_lines_with_a_windows_drive():
+    from cerberus.test_runner import UNITY_OUTPUT_RE
+    for line in ("C:\\work\\test_clamp.c:5:test_adds:PASS\r", "C:/work/test_clamp.c:6:test_clamps:FAIL:Expected 1800 Was 1000",
+                 "/work/test_clamp.c:5:test_adds:PASS"):
+        m = UNITY_OUTPUT_RE.match(line)
+        assert m and m.group("test") in ("test_adds", "test_clamps"), line

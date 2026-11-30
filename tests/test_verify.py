@@ -148,8 +148,10 @@ def test_c_feature_and_group_runs(tmp_path):
     # gate 3 is covered by test_c_head1_runs_in_gate_3 (Head 1 exists only in the original CERBERUS)
     code, out = verify(repo, "verify", "--feature", "sort-shelf", "--skip", "3")
     assert code == 0, out
-    for key in ("0", "1", "2", "4", "7", "9"):
+    for key in ("0", "1", "2", "4", "9") + (() if os.name == "nt" else ("7",)):
         assert status(out, key) == "passed", (key, out)
+    if os.name == "nt":     # MinGW GCC has no ASan/UBSan: skipped with the reason, never passed
+        assert status(out, "7") == "skipped" and "windows_sanitizers" in out
     log = (repo / "cerberus-out/logs/gate-4.log").read_text(encoding="utf-8", errors="replace")
     assert "shelf.sort" in log and "shelf.count" not in log      # only the selected feature ran
 
@@ -184,6 +186,7 @@ def test_c_warning_in_changed_file_fails_gate_2(tmp_path):
 
 
 @needs_cmake
+@pytest.mark.skipif(os.name == "nt", reason="MinGW GCC has no AddressSanitizer")
 def test_c_heap_overflow_only_sanitizer_catches(tmp_path):
     repo = make_repo(tmp_path, "c_demo")
     with open(repo / "src/shelf.c", "a", encoding="utf-8") as fh:
@@ -444,7 +447,7 @@ def test_ios_config_outside_the_project(tmp_path):
         'derived_data = "~/Caches/Lexi/cerberus-verify/DerivedData"\n'
         'build_destination = "generic/platform=iOS"\nbuild_settings = ["CODE_SIGNING_ALLOWED=NO"]\n', encoding="utf-8")
     home = tmp_path / "home"
-    env = dict(os.environ, PYTHONPATH=str(REPO), HOME=str(home))
+    env = dict(os.environ, PYTHONPATH=str(REPO), HOME=str(home), USERPROFILE=str(home))   # ~ on Windows
     p = subprocess.run([sys.executable, "-m", "cerberus.verify", "verify", "--group", "scan", "--dry-run",
                         "--base", "HEAD", "--root", str(repo), "--config", str(cfgdir / "cerberus.toml"),
                         "--destination", "platform=iOS Simulator,id=ABC-123"],
@@ -668,3 +671,36 @@ def test_non_ascii_text_with_a_non_utf8_default_encoding(tmp_path):
 def test_tool_output_in_the_windows_code_page_is_kept():
     assert eng.decode("café ✔".encode("utf-8")) == "café ✔"
     assert "caf" in eng.decode("café".encode("cp1252"))     # not UTF-8: falls back, never raises
+
+
+def test_c_generator_on_windows(monkeypatch):
+    """CMake picks Visual Studio on Windows, and MSVC rejects the GCC flags these
+    gates use, so a GCC-style generator is chosen unless one is configured."""
+    from cerberus.verify.platforms import c_cmake
+    base = {"generator": "", "cmake_args": []}
+    have = {"gcc", "mingw32-make"}
+    monkeypatch.setattr(c_cmake.shutil, "which", lambda t: t if t in have else None)
+    monkeypatch.delenv("CMAKE_GENERATOR", raising=False)
+    monkeypatch.setattr(c_cmake.os, "name", "nt")
+    assert c_cmake._generator(base) == ["-G", "MinGW Makefiles"]
+    have = {"gcc", "ninja"}
+    assert c_cmake._generator(base) == ["-G", "Ninja"]
+    assert c_cmake._generator(dict(base, cmake_args=["-G", "Visual Studio 17 2022"])) == []
+    assert c_cmake._generator(dict(base, generator="Ninja Multi-Config")) == ["-G", "Ninja Multi-Config"]
+    monkeypatch.setenv("CMAKE_GENERATOR", "Ninja")
+    assert c_cmake._generator(base) == []
+    monkeypatch.delenv("CMAKE_GENERATOR")
+    monkeypatch.setattr(c_cmake.os, "name", "posix")
+    assert c_cmake._generator(base) == []
+
+
+@needs_cmake
+def test_c_builds_and_tests_name_their_configuration(tmp_path):
+    """Multi-config builds (Visual Studio, Ninja Multi-Config) need --config and -C."""
+    repo = make_repo(tmp_path, "c_demo")
+    code, out = verify(repo, "verify", "--all", "--dry-run")
+    builds = [l for l in out.splitlines() if l.startswith("$ cmake --build")]
+    tests = [l for l in out.splitlines() if l.startswith("$ ctest")]
+    assert builds and all(" --config " in l for l in builds), builds
+    assert tests and all(" -C " in l for l in tests), tests
+    assert any(" -C Release " in l for l in tests) and any(" -C Debug " in l for l in tests)

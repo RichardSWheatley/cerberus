@@ -19,7 +19,7 @@ from typing import List, Optional, Tuple
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")   # colour codes, if a build enables UNITY_OUTPUT_COLOR
 
 UNITY_OUTPUT_RE = re.compile(
-    r'^(?P<file>[^:]+):(?P<line>\d+):(?P<test>\w+):(?P<result>PASS|FAIL|IGNORE)(?::(?P<msg>.+))?$'
+    r'^(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<test>\w+):(?P<result>PASS|FAIL|IGNORE)(?::(?P<msg>.+?))?\r?$'
 )
 UNITY_SUMMARY_RE = re.compile(
     r'^-+\s*$|^(?P<total>\d+)\s+Tests\s+(?P<fail>\d+)\s+Failures\s+(?P<ignore>\d+)\s+Ignored'

@@ -23,6 +23,8 @@ DEFAULTS = {
         "sanitizers": "address,undefined", "tsan": False,
         "coverage_exts": [".c", ".cc", ".cpp"], "test_exclude": r"(^|/)(tests?|unity)/",
         "hw_command": [], "mull_test_binary": "",
+        "generator": "",                # CMake -G; on Windows "" means MinGW Makefiles or Ninja (GCC flags)
+        "windows_sanitizers": False,    # MinGW GCC has no ASan/UBSan; true for a Clang toolchain that does
     },
     "zephyr": {
         "zephyr_base": "", "app": ".", "boards": [], "unit_platform": "native_sim",
