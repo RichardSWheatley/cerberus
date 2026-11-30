@@ -36,23 +36,30 @@ env:
 jobs:
   # ── CERBERUS's own tests, on the oldest and a current Python ────
   selftest:
-    name: Self-test (Python ${{ matrix.python }})
+    name: Self-test (${{ matrix.os }}, Python ${{ matrix.python }})
     if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'kb-update')
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.9', '3.12']
+        include:
+          - { os: ubuntu-latest, python: '3.9' }
+          - { os: ubuntu-latest, python: '3.12' }
+          - { os: windows-latest, python: '3.12' }   # cp1252, backslash paths, no rm, cmd.exe limits
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - name: Install test tools
+        shell: bash
         run: |
-          pip install pytest semgrep
+          pip install pytest
           if python -c 'import sys; sys.exit(sys.version_info >= (3, 11))'; then pip install tomli; fi
-          sudo apt-get update && sudo apt-get install -y cmake gcc
+          if [ "$RUNNER_OS" = "Linux" ]; then pip install semgrep; sudo apt-get update && sudo apt-get install -y cmake gcc; fi
+      - name: Every text read and write names its encoding
+        shell: bash
+        run: python tools/fix_encoding.py --check $(git ls-files '*.py')
       - name: Run tests
         run: python -m pytest -q tests
 
