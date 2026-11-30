@@ -99,7 +99,7 @@ def plan(ctx: Context) -> list[Gate]:
             if not bundle.exists():
                 continue
             js = out / (b + ".coverage.json")
-            with open(js, "w") as fh:
+            with open(js, "w", encoding="utf-8") as fh:
                 subprocess.run(["xcrun", "xccov", "view", "--archive", "--json", str(bundle)],
                                stdout=fh, check=True)
             for k, v in cov.read_xccov(js, root).items():

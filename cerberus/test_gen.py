@@ -110,6 +110,6 @@ Source code:
     test_code = test_code.strip().removeprefix("```c").removeprefix("```").removesuffix("```").strip()
 
     if output_path:
-        Path(output_path).write_text(test_code)
+        Path(output_path).write_text(test_code, encoding="utf-8")
 
     return test_code

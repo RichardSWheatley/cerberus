@@ -114,7 +114,7 @@ def load(root: Path, path: Path | None = None) -> Config:
         path = Path(path).expanduser().resolve()
         if not path.exists():
             raise FileNotFoundError(f"no config at {path}")
-        return Config(root=root, data=_toml().loads(path.read_text()), config_dir=path.parent)
+        return Config(root=root, data=_toml().loads(path.read_text(encoding="utf-8", errors="replace")), config_dir=path.parent)
     path = root / "cerberus.toml"
-    data = _toml().loads(path.read_text()) if path.exists() else {}
+    data = _toml().loads(path.read_text(encoding="utf-8", errors="replace")) if path.exists() else {}
     return Config(root=root, data=data)

@@ -78,7 +78,7 @@ def twister(outdir: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     for js in Path(outdir).rglob("twister.json") if Path(outdir).exists() else []:
         try:
-            data = json.loads(js.read_text())
+            data = json.loads(js.read_text(encoding="utf-8", errors="replace"))
         except (OSError, json.JSONDecodeError):
             continue
         for suite in data.get("testsuites", []):

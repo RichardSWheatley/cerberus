@@ -104,7 +104,7 @@ def compile_tests(
         capture_output=True,
         text=True,
         timeout=60,
-    )
+     encoding="utf-8", errors="replace")
 
     if result.returncode != 0:
         return False, result.stderr + result.stdout
@@ -125,7 +125,7 @@ def run_tests(binary: str = "./test_runner", timeout: int = 30) -> RunSummary:
             capture_output=True,
             text=True,
             timeout=timeout,
-        )
+         encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         return RunSummary(
             compile_error=f"Test execution timed out after {timeout}s (possible infinite loop or deadlock)",

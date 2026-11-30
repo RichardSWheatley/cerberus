@@ -215,7 +215,7 @@ def compare_benchmarks(current: Path, baseline: Path, tolerance: float, o: Outco
     """Jetpack Macrobenchmark JSON: fail if any metric's median is more than
     `tolerance` worse than the baseline file."""
     def medians(p: Path) -> dict[str, float]:
-        data = json.loads(p.read_text())
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
         out = {}
         for b in data.get("benchmarks", []):
             for metric, vals in b.get("metrics", {}).items():
@@ -228,7 +228,7 @@ def compare_benchmarks(current: Path, baseline: Path, tolerance: float, o: Outco
         return o
     if not baseline.exists():
         baseline.parent.mkdir(parents=True, exist_ok=True)
-        baseline.write_text(current.read_text())
+        baseline.write_text(current.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
         o.detail = f"no baseline yet; saved {baseline.name} from this run"
         return o
     base = medians(baseline)

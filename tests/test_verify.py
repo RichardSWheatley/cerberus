@@ -31,7 +31,7 @@ needs_gradle = pytest.mark.skipif(not (shutil.which("gradle") and shutil.which("
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, encoding="utf-8", errors="replace").stdout
 
 
 def make_repo(tmp_path: Path, fixture: str) -> Path:
@@ -46,7 +46,7 @@ def make_repo(tmp_path: Path, fixture: str) -> Path:
 def verify(repo: Path, *args) -> tuple[int, str]:
     env = dict(os.environ, PYTHONPATH=str(REPO))
     p = subprocess.run([sys.executable, "-m", "cerberus.verify", *args, "--root", str(repo)],
-                       capture_output=True, text=True, env=env, cwd=repo, timeout=1800)
+                       capture_output=True, text=True, env=env, cwd=repo, timeout=1800, encoding="utf-8", errors="replace")
     return p.returncode, p.stdout + p.stderr
 
 
@@ -56,9 +56,9 @@ def status(out: str, key: str) -> str:
 
 
 def edit(path: Path, old: str, new: str) -> None:
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8", errors="replace")
     assert old in text, f"{old!r} not in {path}"
-    path.write_text(text.replace(old, new))
+    path.write_text(text.replace(old, new), encoding="utf-8")
 
 
 # ---------------------------------------------------------------- feature list
@@ -102,7 +102,7 @@ def test_duplicate_ids_rejected():
 
 def test_lcov_and_uncovered(tmp_path):
     info = tmp_path / "c.info"
-    info.write_text("SF:src/a.c\nDA:3,1\nDA:4,0\nDA:5,2\nend_of_record\n")
+    info.write_text("SF:src/a.c\nDA:3,1\nDA:4,0\nDA:5,2\nend_of_record\n", encoding="utf-8")
     hits = cov.read_lcov(info, tmp_path)
     assert cov.uncovered({"src/a.c": {3, 4, 9}}, hits) == {"src/a.c": [4]}   # 9 isn't executable
     assert cov.uncovered({"src/b.c": {1}}, hits) == {"src/b.c": [1]}        # never touched by tests
@@ -110,10 +110,10 @@ def test_lcov_and_uncovered(tmp_path):
 
 def test_jacoco(tmp_path):
     (tmp_path / "app/src/main/java/demo").mkdir(parents=True)
-    (tmp_path / "app/src/main/java/demo/Shelf.java").write_text("x")
+    (tmp_path / "app/src/main/java/demo/Shelf.java").write_text("x", encoding="utf-8")
     xml = tmp_path / "r.xml"
     xml.write_text('<report name="r"><package name="demo"><sourcefile name="Shelf.java">'
-                   '<line nr="10" mi="0" ci="3"/><line nr="11" mi="2" ci="0"/></sourcefile></package></report>')
+                   '<line nr="10" mi="0" ci="3"/><line nr="11" mi="2" ci="0"/></sourcefile></package></report>', encoding="utf-8")
     hits = cov.read_jacoco(xml, tmp_path, ["app/src/main/java"])
     assert hits == {"app/src/main/java/demo/Shelf.java": {10: 3, 11: 0}}
 
@@ -122,7 +122,7 @@ def test_xccov(tmp_path):
     js = tmp_path / "c.json"
     js.write_text(json.dumps({str(tmp_path / "Lexi/Shelf.swift"): [
         {"line": 1, "isExecutable": False}, {"line": 2, "isExecutable": True, "executionCount": 0},
-        {"line": 3, "isExecutable": True, "executionCount": 4}]}))
+        {"line": 3, "isExecutable": True, "executionCount": 4}]}), encoding="utf-8")
     assert cov.read_xccov(js, tmp_path) == {"Lexi/Shelf.swift": {2: 0, 3: 4}}
 
 
@@ -131,12 +131,12 @@ def test_benchmark_baseline(tmp_path):
         return json.dumps({"benchmarks": [{"className": "S", "name": "startup",
                                            "metrics": {"timeToInitialDisplayMs": {"median": ms}}}]})
     cur, base = tmp_path / "cur.json", tmp_path / "base.json"
-    cur.write_text(bench(100))
+    cur.write_text(bench(100), encoding="utf-8")
     o = compare_benchmarks(cur, base, 0.10, Outcome("passed"))
     assert o.status == "passed" and base.exists()          # first run saves the baseline
-    cur.write_text(bench(108))
+    cur.write_text(bench(108), encoding="utf-8")
     assert compare_benchmarks(cur, base, 0.10, Outcome("passed")).status == "passed"
-    cur.write_text(bench(125))
+    cur.write_text(bench(125), encoding="utf-8")
     assert compare_benchmarks(cur, base, 0.10, Outcome("passed")).status == "failed"
 
 
@@ -150,12 +150,12 @@ def test_c_feature_and_group_runs(tmp_path):
     assert code == 0, out
     for key in ("0", "1", "2", "4", "7", "9"):
         assert status(out, key) == "passed", (key, out)
-    log = (repo / "cerberus-out/logs/gate-4.log").read_text()
+    log = (repo / "cerberus-out/logs/gate-4.log").read_text(encoding="utf-8", errors="replace")
     assert "shelf.sort" in log and "shelf.count" not in log      # only the selected feature ran
 
     code, out = verify(repo, "verify", "--group", "shelf", "--skip", "3")
     assert code == 0, out
-    log = (repo / "cerberus-out/logs/gate-4.log").read_text()
+    log = (repo / "cerberus-out/logs/gate-4.log").read_text(encoding="utf-8", errors="replace")
     assert all(t in log for t in ("shelf.count", "shelf.sort", "shelf.null_title"))
 
 
@@ -186,7 +186,7 @@ def test_c_warning_in_changed_file_fails_gate_2(tmp_path):
 @needs_cmake
 def test_c_heap_overflow_only_sanitizer_catches(tmp_path):
     repo = make_repo(tmp_path, "c_demo")
-    with open(repo / "src/shelf.c", "a") as fh:
+    with open(repo / "src/shelf.c", "a", encoding="utf-8") as fh:
         fh.write("\n#include <stdlib.h>\nchar *shelf_copy_first(const shelf_t *s)\n{\n"
                  "    size_t n = strlen(s->titles[0]);\n    char *out = malloc(n);\n"
                  "    memcpy(out, s->titles[0], n + 1);\n    return out;\n}\n")
@@ -199,7 +199,7 @@ def test_c_heap_overflow_only_sanitizer_catches(tmp_path):
     assert status(out, "4") == "passed"            # the ordinary test run misses it
     assert status(out, "cov") == "passed"
     assert status(out, "7") == "failed"            # the sanitizer run catches it
-    assert "heap-buffer-overflow" in (repo / "cerberus-out/logs/gate-7.log").read_text()
+    assert "heap-buffer-overflow" in (repo / "cerberus-out/logs/gate-7.log").read_text(encoding="utf-8", errors="replace")
 
 
 @needs_cmake
@@ -251,7 +251,7 @@ def _has_head1() -> bool:
 def test_c_head1_runs_in_gate_3(tmp_path):
     repo = make_repo(tmp_path, "c_demo")
     code, out = verify(repo, "verify", "--feature", "sort-shelf", "--all", "--gates", "3")
-    log = (repo / "cerberus-out/logs/gate-3.log").read_text()
+    log = (repo / "cerberus-out/logs/gate-3.log").read_text(encoding="utf-8", errors="replace")
     assert "cerberus.cli scan" in log and "HEAD 1" in log
     assert status(out, "3") == "failed"      # Head 1 flags strcmp (S201) in shelf_sort
 
@@ -273,7 +273,7 @@ def test_gradle_group_logic_and_coverage(tmp_path):
     repo = make_repo(tmp_path, "jvm_demo")
     code, out = verify(repo, "verify", "--group", "core", "--gates", "0,1,2,4,9")
     assert code == 0, out
-    log = (repo / "cerberus-out/logs/gate-4.log").read_text()
+    log = (repo / "cerberus-out/logs/gate-4.log").read_text(encoding="utf-8", errors="replace")
     assert "--tests demo.ShelfTest.countsBooks --tests demo.ShelfTest.sortsTitles" in log
 
     src = repo / "lib/src/main/java/demo/Shelf.java"
@@ -296,11 +296,11 @@ def test_ios_commands(tmp_path):
     repo = tmp_path / "app"
     (repo / "docs").mkdir(parents=True)
     git(repo.parent, "init", "-q", str(repo))
-    (repo / "docs/features-lexi.md").write_text(TABLE)
+    (repo / "docs/features-lexi.md").write_text(TABLE, encoding="utf-8")
     (repo / "cerberus.toml").write_text(
         '[project]\nplatform = "ios"\nfeatures = "docs/features-lexi.md"\n\n'
         '[ios]\nproject = "Lexi.xcodeproj"\nscheme = "Lexi"\n'
-        'destination = "platform=iOS Simulator,name=iPhone 17"\n')
+        'destination = "platform=iOS Simulator,name=iPhone 17"\n', encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
     code, out = verify(repo, "verify", "--group", "scan", "--dry-run", "--base", "HEAD")
@@ -348,7 +348,7 @@ def test_nothing_ran_fails_under_strict(tmp_path):
 @needs_cmake
 def test_unmapped_change_selects_every_feature(tmp_path):
     repo = make_repo(tmp_path, "c_demo")
-    (repo / "src/util.c").write_text("int util_noop(void) { return 0; }\n")
+    (repo / "src/util.c").write_text("int util_noop(void) { return 0; }\n", encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "util")
     code, out = verify(repo, "verify", "--changed", "--base", "HEAD~1", "--dry-run")
@@ -386,8 +386,8 @@ def test_early_compiler_warning_survives_a_long_log():
 def _commit_table(repo: Path, platform_toml: str) -> None:
     (repo / "docs").mkdir(parents=True)
     git(repo.parent, "init", "-q", str(repo))
-    (repo / "docs/features-app.md").write_text(TABLE)
-    (repo / "cerberus.toml").write_text(platform_toml)
+    (repo / "docs/features-app.md").write_text(TABLE, encoding="utf-8")
+    (repo / "cerberus.toml").write_text(platform_toml, encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
 
@@ -400,8 +400,8 @@ def test_ios_bundles_are_per_run(tmp_path):
     runs = set()
     for _ in range(2):
         code, out = verify(repo, "verify", "--group", "scan", "--dry-run", "--base", "HEAD")
-        m = re.search(r"-resultBundlePath (\S+)/unit\.xcresult", out)
-        assert m and "/runs/" in m.group(1), out
+        m = re.search(r"-resultBundlePath (\S+)[\\/]unit\.xcresult", out)
+        assert m and "/runs/" in m.group(1).replace("\\", "/"), out
         runs.add(m.group(1))
         import time; time.sleep(1.1)
     assert len(runs) == 2, "each run writes its own bundles"
@@ -420,7 +420,7 @@ def test_cobertura_reader(tmp_path):
     xml = tmp_path / "coverage.xml"
     xml.write_text('<?xml version="1.0"?><coverage><packages><package><classes>'
                    '<class filename="src/a.c"><lines><line number="3" hits="1"/><line number="4" hits="0"/>'
-                   '</lines></class></classes></package></packages></coverage>')
+                   '</lines></class></classes></package></packages></coverage>', encoding="utf-8")
     hits = cov.read_cobertura(xml, tmp_path, [tmp_path])
     assert hits["src/a.c"][3] > 0 and hits["src/a.c"][4] == 0
 
@@ -436,19 +436,19 @@ def test_ios_config_outside_the_project(tmp_path):
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
     cfgdir = tmp_path / "cerberus-ios" / "targets" / "lexi"
     cfgdir.mkdir(parents=True)
-    (cfgdir / "features-lexi.md").write_text(TABLE)
+    (cfgdir / "features-lexi.md").write_text(TABLE, encoding="utf-8")
     (cfgdir / "cerberus.toml").write_text(
         '[project]\nplatform = "ios"\nfeatures = "features-lexi.md"\n'
         'output = "~/Caches/Lexi/cerberus-verify/report"\n\n'
         '[ios]\nproject = "Lexi.xcodeproj"\nscheme = "Lexi"\n'
         'derived_data = "~/Caches/Lexi/cerberus-verify/DerivedData"\n'
-        'build_destination = "generic/platform=iOS"\nbuild_settings = ["CODE_SIGNING_ALLOWED=NO"]\n')
+        'build_destination = "generic/platform=iOS"\nbuild_settings = ["CODE_SIGNING_ALLOWED=NO"]\n', encoding="utf-8")
     home = tmp_path / "home"
     env = dict(os.environ, PYTHONPATH=str(REPO), HOME=str(home))
     p = subprocess.run([sys.executable, "-m", "cerberus.verify", "verify", "--group", "scan", "--dry-run",
                         "--base", "HEAD", "--root", str(repo), "--config", str(cfgdir / "cerberus.toml"),
                         "--destination", "platform=iOS Simulator,id=ABC-123"],
-                       capture_output=True, text=True, env=env, cwd=repo, timeout=600)
+                       capture_output=True, text=True, env=env, cwd=repo, timeout=600, encoding="utf-8", errors="replace")
     out = p.stdout + p.stderr
     dd = str(home / "Caches/Lexi/cerberus-verify/DerivedData")
     assert re.search(rf"-derivedDataPath {re.escape(dd)} build -configuration Release -destination generic/platform=iOS", out), out
@@ -501,20 +501,27 @@ def test_windows_paths_become_git_paths(raw, want):
     assert repo_rel(raw, WIN) == want
 
 
+def test_kotlin_warning_path_from_the_lexi_run():
+    """C3 as the Android thread found it: Kotlin prints file:///E:/..., the root is E:\\..."""
+    root = r"E:\LexiBookTracker\Lunara-Android"
+    kt = "file:///E:/LexiBookTracker/Lunara-Android/app/src/main/java/com/lexi/Details.kt"
+    assert repo_rel(kt, root) == "app/src/main/java/com/lexi/Details.kt"
+
+
 def test_coverage_readers_on_windows_paths(tmp_path):
     lcov = tmp_path / "c.info"
-    lcov.write_text("SF:C:\\work\\app\\src\\shelf.c\nDA:3,1\nDA:4,0\nend_of_record\n")
+    lcov.write_text("SF:C:\\work\\app\\src\\shelf.c\nDA:3,1\nDA:4,0\nend_of_record\n", encoding="utf-8")
     xml = tmp_path / "coverage.xml"
     xml.write_text('<coverage><packages><package><classes><class filename="src\\shelf.c"><lines>'
                    '<line number="3" hits="1"/><line number="4" hits="0"/></lines></class>'
-                   '</classes></package></packages></coverage>')
+                   '</classes></package></packages></coverage>', encoding="utf-8")
     xccov = tmp_path / "x.json"
     xccov.write_text(json.dumps({"C:\\work\\app\\src\\shelf.c": [
         {"line": 3, "isExecutable": True, "executionCount": 1},
-        {"line": 4, "isExecutable": True, "executionCount": 0}]}))
+        {"line": 4, "isExecutable": True, "executionCount": 0}]}), encoding="utf-8")
     gcov = tmp_path / "a.gcov.json"
     gcov.write_text(json.dumps({"current_working_directory": "C:\\work\\app\\build", "files": [
-        {"file": "..\\src\\shelf.c", "lines": [{"line_number": 3, "count": 1}, {"line_number": 4, "count": 0}]}]}))
+        {"file": "..\\src\\shelf.c", "lines": [{"line_number": 3, "count": 1}, {"line_number": 4, "count": 0}]}]}), encoding="utf-8")
     changed = {"src/shelf.c": {3, 4}}
     for hits in (cov.read_lcov(lcov, Path(WIN)), cov.read_cobertura(xml, Path(WIN)),
                  cov.read_xccov(xccov, Path(WIN)), cov.read_gcov_json([gcov], Path(WIN))):
@@ -549,8 +556,8 @@ def test_windows_paths_are_shown_unquoted():
 def test_file_steps_need_no_shell(tmp_path):
     d = tmp_path / "res" / "deep"
     d.mkdir(parents=True)
-    (d / "a.gcda").write_text("x")
-    (d / "keep.txt").write_text("x")
+    (d / "a.gcda").write_text("x", encoding="utf-8")
+    (d / "keep.txt").write_text("x", encoding="utf-8")
     log = []
     assert eng.run_step(eng.delete_glob(tmp_path, "*.gcda"), log) == 0
     assert not (d / "a.gcda").exists() and (d / "keep.txt").exists()
@@ -588,7 +595,7 @@ def test_no_shell_commands_and_no_overlong_commands(tmp_path, platform, toml):
     cmd.exe accepts, even with 400 tests selected (C1, C4)."""
     repo = tmp_path / "app"
     _commit_table(repo, f'[project]\nplatform = "{platform}"\nfeatures = "docs/features-app.md"\n\n' + toml)
-    (repo / "docs/features-app.md").write_text(HEAD + _many(400) + "\n" + _many(30, "ui:", "u") + "\n")
+    (repo / "docs/features-app.md").write_text(HEAD + _many(400) + "\n" + _many(30, "ui:", "u") + "\n", encoding="utf-8")
     code, out = verify(repo, "verify", "--all", "--dry-run", "--base", "HEAD")
     cmds = [l[2:] for l in out.splitlines() if l.startswith("$ ")]
     assert cmds, out
@@ -609,13 +616,55 @@ def test_twister_is_run_with_python(tmp_path):
     _commit_table(repo, '[project]\nplatform = "zephyr"\nfeatures = "docs/features-app.md"\n\n'
                   '[zephyr]\nzephyr_base = "/opt/zephyr"\nboards = ["b"]\n')
     code, out = verify(repo, "verify", "--all", "--dry-run", "--base", "HEAD")
-    assert re.search(r"^\$ \S*python\S* /opt/zephyr/scripts/twister ", out, re.M), out
+    assert re.search(r"^\$ \S*python\S* [\\/]opt[\\/]zephyr[\\/]scripts[\\/]twister ", out, re.M), out
 
 
 def test_gradlew_bat_on_windows(tmp_path, monkeypatch):
     from cerberus.verify.platforms import android
-    (tmp_path / "gradlew.bat").write_text("@echo off\n")
+    (tmp_path / "gradlew.bat").write_text("@echo off\n", encoding="utf-8")
     monkeypatch.setattr(android.os, "name", "nt")
     assert android._gradlew({"gradlew": "./gradlew"}, tmp_path).endswith("gradlew.bat")
     monkeypatch.setattr(android.os, "name", "posix")
     assert android._gradlew({"gradlew": "./gradlew"}, tmp_path).endswith("gradlew")
+
+
+# ---------------------------------------------------------------- non-UTF-8 default encoding
+#
+# Windows reads and writes text in its ANSI code page (cp1252) unless told otherwise.
+# The C locale with coercion off gives Python an ASCII default here, which is stricter
+# than cp1252, so a run that survives it survives Windows.
+
+def _ansi_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8", "LC_ALL", "LANG")}
+    env.update(PYTHONPATH=str(REPO), LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+    return env
+
+
+def test_ansi_default_encoding_is_in_effect():
+    p = subprocess.run([sys.executable, "-c", "import locale; print(locale.getpreferredencoding(False))"],
+                       capture_output=True, text=True, env=_ansi_env(), encoding="utf-8")
+    assert "utf" not in p.stdout.lower(), p.stdout
+
+
+@needs_cmake
+def test_non_ascii_text_with_a_non_utf8_default_encoding(tmp_path):
+    """Non-ASCII in the feature list, a compiler warning and a commit message must
+    not crash verify, its log files or its report when the default encoding isn't UTF-8."""
+    repo = make_repo(tmp_path, "c_demo")
+    edit(repo / "docs/features-demo.md", "| Shelf exports to CSV |", "| Shelf exports to CSV: café, Ærø ✔ |")
+    edit(repo / "src/shelf.c", "    s->count = 0;", "    int unused = 3; /* café ✔ → */\n    s->count = 0;")
+    git(repo, "-c", "user.name=Zoë", "-c", "user.email=t@t", "commit", "-qam", "naïve café ✔")
+    p = subprocess.run([sys.executable, "-m", "cerberus.verify", "verify", "--feature", "sort-shelf",
+                        "--gates", "0,1,2,4", "--all", "--root", str(repo)],
+                       capture_output=True, env=_ansi_env(), cwd=repo, timeout=900)
+    out = (p.stdout + p.stderr).decode("utf-8", errors="replace")
+    assert "Traceback" not in out and "UnicodeEncodeError" not in out and "UnicodeDecodeError" not in out, out
+    assert p.returncode == 1 and status(out, "2") == "failed", out       # the warning was found, not lost
+    report = (repo / "cerberus-out" / "verify-report.md").read_text(encoding="utf-8")
+    assert "café, Ærø ✔" in report and "café, Ærø" in out     # printed too, not crashed on
+    assert "café ✔ →" in (repo / "cerberus-out/logs/gate-2.log").read_text(encoding="utf-8")
+
+
+def test_tool_output_in_the_windows_code_page_is_kept():
+    assert eng.decode("café ✔".encode("utf-8")) == "café ✔"
+    assert "caf" in eng.decode("café".encode("cp1252"))     # not UTF-8: falls back, never raises

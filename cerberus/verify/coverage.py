@@ -23,7 +23,7 @@ Hits = dict[str, dict[int, int]]
 def changed_lines(repo: Path, base: str, exts: tuple[str, ...], exclude: re.Pattern | None = None) -> dict[str, set[int]]:
     """Added or modified lines since `base`, including uncommitted work."""
     out = subprocess.run(["git", "-C", str(repo), "diff", "-U0", "--no-color", base, "--"],
-                         capture_output=True, text=True, check=False).stdout
+                         capture_output=True, text=True, check=False, encoding="utf-8", errors="replace").stdout
     result: dict[str, set[int]] = {}
     current = None
     for line in out.splitlines():
@@ -54,7 +54,7 @@ def _merge(hits: Hits, path: str, line: int, count: int) -> None:
 def read_lcov(path: Path, repo: Path) -> Hits:
     hits: Hits = {}
     current = None
-    for line in path.read_text(errors="replace").splitlines():
+    for line in path.read_text(errors="replace", encoding="utf-8").splitlines():
         if line.startswith("SF:"):
             current = _norm(line[3:], repo)
         elif line.startswith("DA:") and current:
@@ -86,7 +86,7 @@ def read_jacoco(path: Path, repo: Path, source_roots: list[str]) -> Hits:
 
 def read_xccov(path: Path, repo: Path) -> Hits:
     """Output of `xcrun xccov view --archive --json <xcresult>`: {file: [{line, isExecutable, executionCount}]}."""
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     hits: Hits = {}
     for file, lines in data.items():
         rel = _norm(file, repo)
@@ -100,7 +100,7 @@ def read_gcov_json(paths: list[Path], repo: Path) -> Hits:
     """gcov --json-format output (.gcov.json.gz), GCC 9+."""
     hits: Hits = {}
     for p in paths:
-        raw = gzip.open(p, "rt").read() if p.suffix == ".gz" else p.read_text()
+        raw = gzip.open(p, "rt", encoding="utf-8", errors="replace").read() if p.suffix == ".gz" else p.read_text(encoding="utf-8", errors="replace")
         data = json.loads(raw)
         cwd = data.get("current_working_directory", "")
         for f in data.get("files", []):

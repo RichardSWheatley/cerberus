@@ -62,7 +62,7 @@ int main(void) { UNITY_BEGIN(); return UNITY_END(); }
 def unity_dir(tmp_path_factory):
     d = tmp_path_factory.mktemp("unity")
     r = subprocess.run(["git", "clone", "-q", "--depth", "1", "https://github.com/ThrowTheSwitch/Unity.git",
-                        str(d / "u")], capture_output=True, text=True)
+                        str(d / "u")], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         pytest.skip("couldn't clone Unity: " + r.stderr[-200:])
     return d / "u" / "src"
@@ -70,19 +70,19 @@ def unity_dir(tmp_path_factory):
 
 def run_analyze(tmp_path: Path, unity_dir: Path, test_code: str, monkeypatch, ai_verdict="approve"):
     src = tmp_path / "clamp.c"
-    src.write_text(SOURCE)
+    src.write_text(SOURCE, encoding="utf-8")
     monkeypatch.setattr(cli, "run_ai_analysis", lambda *a, **k: {
         "findings": [], "verdict": ai_verdict, "verdict_reason": "model says fine", "metrics": {"risk_score": 1}})
 
     def fake_gen(source, filepath, findings, test_file):
-        Path(test_file).write_text(test_code)
+        Path(test_file).write_text(test_code, encoding="utf-8")
         return test_code
     monkeypatch.setattr(cli, "generate_unity_tests", fake_gen)
     args = Namespace(files=[str(src)], no_tests=False, unity_dir=str(unity_dir), test_dir=str(tmp_path / "t"),
                      output_dir=str(tmp_path / "out"), kb_dir=None, cflags=None, scan_only=False)
     result = cli.run_analyze(str(src), args)
-    summary = json.loads((tmp_path / "out" / "clamp_summary.json").read_text())
-    comment = (tmp_path / "out" / "clamp_pr_comment.md").read_text()
+    summary = json.loads((tmp_path / "out" / "clamp_summary.json").read_text(encoding="utf-8", errors="replace"))
+    comment = (tmp_path / "out" / "clamp_pr_comment.md").read_text(encoding="utf-8", errors="replace")
     return result, summary, comment
 
 
@@ -112,11 +112,11 @@ def test_model_block_is_never_lowered(tmp_path, unity_dir, monkeypatch):
 def test_exit_codes_match_verdicts(tmp_path, unity_dir, monkeypatch):
     for code, expected_exit in ((PASSING, 0), (FAILING, 2), (NOT_COMPILING, 1)):
         src = tmp_path / "clamp.c"
-        src.write_text(SOURCE)
+        src.write_text(SOURCE, encoding="utf-8")
         monkeypatch.setattr(cli, "run_ai_analysis", lambda *a, **k: {"findings": [], "verdict": "approve",
                                                                     "verdict_reason": "", "metrics": {}})
         monkeypatch.setattr(cli, "generate_unity_tests",
-                            lambda s, f, fi, t, code=code: Path(t).write_text(code) and code)
+                            lambda s, f, fi, t, code=code: Path(t).write_text(code, encoding="utf-8") and code)
         args = Namespace(files=[str(src)], no_tests=False, unity_dir=str(unity_dir), test_dir=str(tmp_path / "t"),
                          output_dir=str(tmp_path / "out"), kb_dir=None, cflags=None, scan_only=False)
         with pytest.raises(SystemExit) as e:
@@ -127,9 +127,9 @@ def test_exit_codes_match_verdicts(tmp_path, unity_dir, monkeypatch):
 @needs_gcc
 def test_coloured_unity_output_is_parsed(tmp_path, unity_dir):
     src = tmp_path / "clamp.c"
-    src.write_text(SOURCE)
+    src.write_text(SOURCE, encoding="utf-8")
     test = tmp_path / "test_clamp.c"
-    test.write_text(FAILING)
+    test.write_text(FAILING, encoding="utf-8")
     summary = compile_and_run(str(test), [str(src)], str(unity_dir), str(tmp_path / "bin"),
                               extra_cflags=["-DUNITY_OUTPUT_COLOR"])
     assert summary.total == 2 and summary.failed == 1
@@ -139,7 +139,7 @@ def test_coloured_unity_output_is_parsed(tmp_path, unity_dir):
 def cerberus(*args, cwd=None):
     env = dict(os.environ, PYTHONPATH=str(REPO))
     return subprocess.run([sys.executable, "-m", "cerberus", *args], capture_output=True, text=True,
-                          cwd=cwd, env=env)
+                          cwd=cwd, env=env, encoding="utf-8", errors="replace")
 
 
 def test_missing_file_fails(tmp_path):
@@ -149,10 +149,10 @@ def test_missing_file_fails(tmp_path):
 
 def test_scan_writes_its_reports_and_runs_every_stage(tmp_path):
     src = tmp_path / "m.c"
-    src.write_text("#define SQUARE(x) ((x) * (x))\nint area(int w) { return SQUARE(w); }\n")
+    src.write_text("#define SQUARE(x) ((x) * (x))\nint area(int w) { return SQUARE(w); }\n", encoding="utf-8")
     out = tmp_path / "o"
     cerberus("scan", str(src), "--output-dir", str(out))
-    summary = json.loads((out / "m_summary.json").read_text())
+    summary = json.loads((out / "m_summary.json").read_text(encoding="utf-8", errors="replace"))
     for f in ("m_summary.json", "m_pr_comment.md", "m.sarif"):
         assert (out / f).exists(), f
     text = json.dumps(summary)
@@ -177,5 +177,22 @@ def test_cli_starts_on_python_39():
         pytest.skip("Python 3.9 not installed")
     env = dict(os.environ, PYTHONPATH=str(REPO))
     for args in (["--help"], ["verify", "--help"], ["scan", "--help"]):
-        p = subprocess.run([str(py39), "-m", "cerberus", *args], capture_output=True, text=True, env=env)
+        p = subprocess.run([str(py39), "-m", "cerberus", *args], capture_output=True, text=True, env=env, encoding="utf-8", errors="replace")
         assert p.returncode == 0, (args, p.stderr[-300:])
+
+
+def test_scan_with_a_non_utf8_default_encoding(tmp_path):
+    """Non-ASCII source and report text with an ASCII default encoding (as on Windows,
+    whose default is cp1252): no crash, and the reports are UTF-8."""
+    src = tmp_path / "m.c"
+    src.write_text("/* café ✔ → Ærø */\n#define SQUARE(x) ((x) * (x))\nint area(int w) { return SQUARE(w); }\n",
+                   encoding="utf-8")
+    out = tmp_path / "o"
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8", "LC_ALL", "LANG")}
+    env.update(PYTHONPATH=str(REPO), LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+    p = subprocess.run([sys.executable, "-m", "cerberus", "scan", str(src), "--output-dir", str(out)],
+                       capture_output=True, env=env, timeout=300)
+    text = (p.stdout + p.stderr).decode("utf-8", errors="replace")
+    assert "Traceback" not in text and "Unicode" not in text, text
+    for f in ("m_summary.json", "m_pr_comment.md", "m.sarif"):
+        (out / f).read_text(encoding="utf-8")

@@ -94,7 +94,7 @@ def static_gate(ctx: Context, exts: tuple[str, ...], head1_exts: tuple[str, ...]
         errors, warnings = [], []
         if rules and out_json.exists():
             try:
-                data = json.loads(out_json.read_text())
+                data = json.loads(out_json.read_text(encoding="utf-8", errors="replace"))
             except json.JSONDecodeError:
                 data = {}
             for r in data.get("results", []):

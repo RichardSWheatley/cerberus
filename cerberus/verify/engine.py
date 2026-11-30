@@ -153,18 +153,27 @@ def run_step(step: Step, log_lines: list[str]) -> int:
     env.update(step.env)
     log_lines.append(f"$ {step.show()}")
     try:
-        proc = subprocess.run(step.argv, cwd=step.cwd, env=env, capture_output=True,
-                              text=True, timeout=step.timeout)
+        proc = subprocess.run(step.argv, cwd=step.cwd, env=env, capture_output=True, timeout=step.timeout)
     except FileNotFoundError as e:
         log_lines.append(str(e))
         return 127
     except subprocess.TimeoutExpired:
         log_lines.append(f"timed out after {step.timeout}s")
         return 124
-    log_lines.append(_bounded(proc.stdout))
+    log_lines.append(_bounded(decode(proc.stdout)))
     if proc.stderr:
-        log_lines.append(_bounded(proc.stderr))
+        log_lines.append(_bounded(decode(proc.stderr)))
     return proc.returncode
+
+
+def decode(raw: bytes) -> str:
+    """Tool output as text. Most tools write UTF-8; on Windows Gradle, MSVC and others
+    may write the ANSI code page instead, so that is the fallback. Never raises."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        import locale
+        return raw.decode(locale.getpreferredencoding(False) or "latin-1", errors="replace")
 
 
 LOG_HEAD, LOG_TAIL = 2_000_000, 6_000_000

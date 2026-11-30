@@ -36,7 +36,7 @@ PLATFORMS = {"c": c_cmake, "zephyr": zephyr, "ios": ios, "android": android}
 
 def _repo_root(start: Path) -> Path:
     out = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
     return Path(out.stdout.strip()) if out.returncode == 0 else start
 
 
@@ -205,7 +205,7 @@ def _run_tests_in(plat, ctx, wt: Path, tests, log_path: Path) -> tuple[str, dict
         if code not in s.ok_codes and n < len(steps) - 1:
             state = "build failed"
             break
-    log_path.write_text("\n".join(log))
+    log_path.write_text("\n".join(log), encoding="utf-8")
     if state != "built":
         return state, {}, []
     from . import results as res
@@ -238,9 +238,9 @@ def cmd_verify_fix(args) -> int:
     test_rx = re.compile(section.get("test_exclude") or r"(^|/)tests?/")
     support_rx = re.compile(TEST_SUPPORT.get(name, r"$^"))
     fix = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", args.fix + "^{commit}"],
-                         capture_output=True, text=True, check=True).stdout.strip()
+                         capture_output=True, text=True, check=True, encoding="utf-8", errors="replace").stdout.strip()
     changed = subprocess.run(["git", "-C", str(root), "diff", "--name-only", f"{fix}^", fix],
-                             capture_output=True, text=True, check=True).stdout.split()
+                             capture_output=True, text=True, check=True, encoding="utf-8", errors="replace").stdout.split()
     test_files = [p for p in changed if test_rx.search(p) or support_rx.search(p)]
     ctx = common.Context(cfg=cfg, root=root, selection=chosen, all_features=all_features)
     cfg.output.mkdir(parents=True, exist_ok=True)
@@ -325,6 +325,8 @@ def add_parsers(sub) -> None:
 
 
 def main(argv=None) -> int:
+    from .console import utf8_output
+    utf8_output()
     p = argparse.ArgumentParser(prog="cerberus", description="CERBERUS verify")
     sub = p.add_subparsers(dest="command", required=True)
     add_parsers(sub)

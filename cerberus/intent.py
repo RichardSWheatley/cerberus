@@ -310,5 +310,5 @@ def check_intent(source: str, filepath: str = "<stdin>") -> List[IntentFinding]:
 
 def scan_intent(filepath: str) -> List[IntentFinding]:
     """Run intent analysis on a file."""
-    source = Path(filepath).read_text(errors="replace")
+    source = Path(filepath).read_text(errors="replace", encoding="utf-8")
     return check_intent(source, filepath)

@@ -1352,5 +1352,5 @@ def scan_source(source: str, filepath: str = "<stdin>") -> List[Finding]:
 
 def scan_file(filepath: str) -> List[Finding]:
     """Run all deterministic scans on a file."""
-    source = Path(filepath).read_text(errors="replace")
+    source = Path(filepath).read_text(errors="replace", encoding="utf-8")
     return scan_source(source, filepath)

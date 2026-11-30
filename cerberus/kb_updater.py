@@ -63,7 +63,7 @@ def is_update_due(kb_dir: Optional[Path] = None) -> bool:
     if not meta_file.exists():
         return True
     try:
-        meta = json.loads(meta_file.read_text())
+        meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
         next_update = datetime.fromisoformat(meta.get("next_update", "2000-01-01"))
         return datetime.now() >= next_update
     except (json.JSONDecodeError, ValueError):
@@ -76,7 +76,7 @@ def load_kb(kb_dir: Optional[Path] = None) -> Optional[str]:
     if not kb_file.exists():
         return None
     try:
-        data = json.loads(kb_file.read_text())
+        data = json.loads(kb_file.read_text(encoding="utf-8", errors="replace"))
         # Flatten into a concise text summary for the AI context window
         lines = ["Recent security advisories and standards updates:"]
         for source in data:
@@ -124,7 +124,7 @@ def update_kb(kb_dir: Optional[Path] = None) -> Dict[str, Any]:
     target_dir = kb_dir or Path(".")
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    (target_dir / KB_FILE.name).write_text(json.dumps(data, indent=2))
+    (target_dir / KB_FILE.name).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     # Save metadata
     now = datetime.now()
@@ -133,7 +133,7 @@ def update_kb(kb_dir: Optional[Path] = None) -> Dict[str, Any]:
         "next_update": (now + timedelta(days=14)).isoformat(),
         "sources_checked": [s["id"] for s in SOURCES],
     }
-    (target_dir / KB_META_FILE.name).write_text(json.dumps(meta, indent=2))
+    (target_dir / KB_META_FILE.name).write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     total_items = sum(len(s.get("items", [])) for s in data)
 

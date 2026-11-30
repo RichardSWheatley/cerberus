@@ -53,7 +53,7 @@ def get_pr_changed_files() -> list[str]:
         result = subprocess.run(
             ["git", "diff", "--name-only", f"origin/{base}...HEAD", "--", "*.c", "*.h"],
             capture_output=True, text=True, check=True,
-        )
+         encoding="utf-8", errors="replace")
         return [f.strip() for f in result.stdout.splitlines() if f.strip()]
     except subprocess.CalledProcessError:
         # Fallback: diff against HEAD~1
@@ -61,7 +61,7 @@ def get_pr_changed_files() -> list[str]:
             result = subprocess.run(
                 ["git", "diff", "--name-only", "HEAD~1", "--", "*.c", "*.h"],
                 capture_output=True, text=True, check=True,
-            )
+             encoding="utf-8", errors="replace")
             return [f.strip() for f in result.stdout.splitlines() if f.strip()]
         except subprocess.CalledProcessError:
             return []
@@ -130,20 +130,20 @@ def write_reports(filepath, output_dir, scanner_findings, ai_result, test_summar
     module_name = Path(filepath).stem
     all_findings = scanner_findings + ai_result.get("findings", [])
     (output_dir / f"{module_name}_pr_comment.md").write_text(
-        generate_pr_comment(filepath, scanner_findings, ai_result, test_summary))
+        generate_pr_comment(filepath, scanner_findings, ai_result, test_summary), encoding="utf-8")
     annotations = generate_github_annotations(filepath, all_findings)
     if os.environ.get("GITHUB_ACTIONS"):
         print(annotations)
     (output_dir / f"{module_name}_summary.json").write_text(
-        generate_json_summary(filepath, scanner_findings, ai_result, test_summary))
-    (output_dir / f"{module_name}.sarif").write_text(generate_sarif(filepath, all_findings))
+        generate_json_summary(filepath, scanner_findings, ai_result, test_summary), encoding="utf-8")
+    (output_dir / f"{module_name}.sarif").write_text(generate_sarif(filepath, all_findings), encoding="utf-8")
     print(f"\n  Reports written to {output_dir}/")
 
 
 def run_analyze(filepath: str, args) -> dict:
     """Run the full analysis pipeline on a single file."""
     filepath = str(Path(filepath).resolve() if Path(filepath).exists() else filepath)
-    source = Path(filepath).read_text(errors="replace")
+    source = Path(filepath).read_text(errors="replace", encoding="utf-8")
 
     print(f"\n{'='*60}")
     print(f"  ⛨  CERBERUS — Three-Headed Code Guardian")
@@ -327,6 +327,8 @@ def cmd_kb_check(args):
 
 
 def main():
+    from cerberus.verify.console import utf8_output
+    utf8_output()
     parser = argparse.ArgumentParser(
         prog="cerberus",
         description="CERBERUS — deterministic scan + AI analysis + Unity tests",

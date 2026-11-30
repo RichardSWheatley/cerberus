@@ -81,10 +81,10 @@ def ide_lines(results: list[RunResult]) -> list[str]:
 def write(out_dir: Path, md: str, results: list[RunResult]) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "verify-report.md"
-    path.write_text(md)
+    path.write_text(md, encoding="utf-8")
     logs = out_dir / "logs"
     logs.mkdir(exist_ok=True)
     for r in results:
         if r.outcome.log:
-            (logs / f"gate-{r.gate.key}.log").write_text(r.outcome.log)
+            (logs / f"gate-{r.gate.key}.log").write_text(r.outcome.log, encoding="utf-8")
     return path
