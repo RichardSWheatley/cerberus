@@ -11,6 +11,7 @@ from typing import Callable
 
 from .. import coverage as cov
 from ..config import Config
+from ..paths import repo_rel
 from ..engine import FAILED, PASSED, Gate, Outcome, Step
 from ..features import Feature, TestRef, tests_of
 
@@ -78,7 +79,7 @@ def static_gate(ctx: Context, exts: tuple[str, ...], head1_exts: tuple[str, ...]
 
     if head1_exts and _head1_available():
         c_files = [t for t in targets if t.endswith(head1_exts)] if scoped else \
-            sorted(str(p.relative_to(ctx.root)) for e in head1_exts for p in ctx.root.rglob(f"*{e}")
+            sorted(p.relative_to(ctx.root).as_posix() for e in head1_exts for p in ctx.root.rglob(f"*{e}")
                    if ".git" not in p.parts and "build" not in p.parts and "cerberus-out" not in p.parts)
         if c_files:
             gate.steps.append(Step([sys.executable, "-m", "cerberus.cli", "scan", *c_files,
@@ -160,16 +161,12 @@ def warning_check(ctx: Context, pattern: str, exts: tuple[str, ...]) -> Callable
     must capture path, line and message."""
     rx = re.compile(pattern, re.M)
     changed = set(ctx.changed_files(exts))
-    root = str(ctx.root.resolve())
 
     def check(g: Gate, o: Outcome) -> Outcome:
         found = set()
         for m in rx.finditer(o.log):
             path, line, msg = [x for x in m.groups() if x is not None][:3]
-            if path.startswith("file://"):
-                path = path[7:]
-            if path.startswith(root + "/"):
-                path = path[len(root) + 1:]
+            path = repo_rel(path, ctx.root)     # Windows, file:// and absolute spellings -> git's
             if ctx.everything or not changed or path in changed:
                 found.add(f"{path}:{line}: {msg.strip()}")
         o.findings = sorted(found)

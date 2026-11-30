@@ -82,8 +82,8 @@ def parse(text: str) -> list[Feature]:
         if len(cells) < len(cols):
             cells += [""] * (len(cols) - len(cells))
         fid = cells[i_id]
-        if not fid:
-            continue
+        if not fid or fid.lower() == "feature id" or re.fullmatch(r":?-+:?", fid):
+            continue        # a repeated header or separator row, not a feature
         if fid in seen:
             raise FeatureError(f"duplicate feature id {fid!r}")
         seen.add(fid)

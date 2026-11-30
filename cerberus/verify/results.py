@@ -86,7 +86,7 @@ def twister(outdir: Path) -> dict[str, str]:
             if status in ("skipped", "filtered", "not run", "notrun"):
                 continue
             result = PASSED if status == "passed" else FAILED
-            name = suite.get("name", "")
+            name = suite.get("name", "").replace("\\", "/")
             for key in {name, name.rsplit("/", 1)[-1], name.rsplit("/", 1)[0]}:
                 if key and out.get(key) != FAILED:
                     out[key] = result

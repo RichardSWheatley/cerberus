@@ -8,10 +8,11 @@ which feature failed.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from .. import coverage as cov
-from ..engine import Gate, Step
+from ..engine import chunks, remove, Gate, Step
 from ..features import TestRef
 from .. import results as res
 from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check
@@ -34,12 +35,25 @@ def _selectors(tests: list[TestRef]) -> list[str]:
     return args
 
 
-def _twister(z: dict, root: Path, out: Path, platforms: list[str], tests: list[TestRef], extra=()) -> Step:
-    twister = str(_base(z) / "scripts" / "twister")
-    argv = [twister, "--inline-logs", "-v", "-O", str(out)]
+def _twister_cmd(z: dict) -> list[str]:
+    """Twister is a Python script with no .exe; Windows can't run it by name, so it is
+    run with this Python, the way `west twister` does."""
+    return [sys.executable, str(_base(z) / "scripts" / "twister")]
+
+
+def _twister(z: dict, root: Path, out: Path, platforms: list[str], tests: list[TestRef], extra=()) -> list[Step]:
+    """One Twister run, or several when the selector list would make the command too
+    long for Windows; each run gets its own -O folder under `out`. The result and
+    coverage readers look in every folder under `out`."""
+    head = _twister_cmd(z) + ["--inline-logs", "-v"]
     for p in platforms:
-        argv += ["-p", p]
-    return Step(argv + _selectors(tests) + list(extra), cwd=root)
+        head += ["-p", p]
+    sel = [["-T", t.name] if "/" in t.name else ["-s", t.name] for t in tests]
+    runs = chunks(head + ["-O", str(out / "run0")] + list(extra), sel) if sel else [[]]
+    if len(runs) == 1:
+        return [Step(head + ["-O", str(out)] + sum(runs[0], []) + list(extra), cwd=root)]
+    return [remove(out)] + [Step(head + ["-O", str(out / f"run{i}")] + sum(r, []) + list(extra), cwd=root,
+                                 ok_codes=(0, 1)) for i, r in enumerate(runs)]
 
 
 def _check(tests: list[TestRef], outdir: Path):
@@ -51,7 +65,7 @@ def plan(ctx: Context) -> list[Gate]:
     root = ctx.root
     out = ctx.out("twister")       # this run's own folder: results are never read from older runs
     exts = tuple(z["coverage_exts"])
-    twister = str(_base(z) / "scripts" / "twister")
+    twister = str(_base(z) / "scripts" / "twister")     # requires= checks the script exists
     gates: list[Gate] = []
 
     # 1 Build every shipping board, warnings as errors
@@ -75,8 +89,7 @@ def plan(ctx: Context) -> list[Gate]:
     g4 = Gate(4, "Unit tests", "Each function does what it claims", requires=(twister,),
               check=_check(unit, out / "unit"))
     if unit:
-        g4.steps = [_twister(z, root, out / "unit", host, unit,
-                             COVERAGE_ARGS)]
+        g4.steps = _twister(z, root, out / "unit", host, unit, COVERAGE_ARGS)
     else:
         g4.skip_reason = nothing("unit")
     gates.append(g4)
@@ -84,8 +97,7 @@ def plan(ctx: Context) -> list[Gate]:
     g5 = Gate(5, "Integration tests", "Drivers and subsystems work together", requires=(twister,),
               check=_check(integ, out / "integration"))
     if integ:
-        g5.steps = [_twister(z, root, out / "integration", host, integ,
-                             COVERAGE_ARGS)]
+        g5.steps = _twister(z, root, out / "integration", host, integ, COVERAGE_ARGS)
     else:
         g5.skip_reason = nothing("integration")
     gates.append(g5)
@@ -94,9 +106,9 @@ def plan(ctx: Context) -> list[Gate]:
 
     def lcov_hits() -> cov.Hits:
         hits: cov.Hits = {}
-        for xml in [out / "unit" / "coverage" / "coverage.xml", out / "integration" / "coverage" / "coverage.xml"]:
-            if not xml.exists():
-                continue
+        xmls = [x for d in (out / "unit", out / "integration") if d.exists()
+                for x in d.rglob("coverage.xml") if x.parent.name == "coverage"]
+        for xml in xmls:
             for k, v in cov.read_cobertura(xml, root, [root, zbase]).items():
                 for ln, n in v.items():
                     hits.setdefault(k, {})[ln] = hits.get(k, {}).get(ln, 0) + n
@@ -111,10 +123,10 @@ def plan(ctx: Context) -> list[Gate]:
     g6 = Gate(6, "Hardware and feature tests", "It works on the part", requires=(twister,),
               check=collect_failures(TWISTER_FAIL))
     if hw and z["emulation_platforms"]:
-        g6.steps.append(_twister(z, root, out / "emulation", z["emulation_platforms"], hw))
+        g6.steps += _twister(z, root, out / "emulation", z["emulation_platforms"], hw)
     if hw and z["hardware_map"]:
-        g6.steps.append(_twister(z, root, out / "device", [], hw,
-                                 ["--device-testing", "--hardware-map", str(root / z["hardware_map"])]))
+        g6.steps += _twister(z, root, out / "device", [], hw,
+                             ["--device-testing", "--hardware-map", str(root / z["hardware_map"])])
     if not g6.steps:
         g6.skip_reason = nothing("hw") if not hw else "set [zephyr] emulation_platforms or hardware_map"
     gates.append(g6)
@@ -124,7 +136,7 @@ def plan(ctx: Context) -> list[Gate]:
     g7 = Gate(7, "Runtime safety", "No memory errors or undefined behaviour", requires=(twister,),
               check=_check(unit + [t for t in integ if t not in unit], out / "sanitizers"))
     if san:
-        g7.steps = [_twister(z, root, out / "sanitizers", host, san, ["--enable-asan", "--enable-ubsan"])]
+        g7.steps = _twister(z, root, out / "sanitizers", host, san, ["--enable-asan", "--enable-ubsan"])
     else:
         g7.skip_reason = nothing("unit or integration")
     gates.append(g7)
@@ -133,7 +145,7 @@ def plan(ctx: Context) -> list[Gate]:
     g8 = Gate(8, "Performance and power", "Timing and stack budgets hold", requires=(twister,),
               check=collect_failures(TWISTER_FAIL))
     if perf:
-        g8.steps = [_twister(z, root, out / "perf", z["emulation_platforms"] or host, perf)]
+        g8.steps = _twister(z, root, out / "perf", z["emulation_platforms"] or host, perf)
     else:
         g8.skip_reason = nothing("perf")
     gates.append(g8)
@@ -141,7 +153,7 @@ def plan(ctx: Context) -> list[Gate]:
     reg = ctx.regression_tests("unit", "integration")
     g9 = Gate(9, "Regression", "Past bugs stay fixed", requires=(twister,), check=_check(reg, out / "regression"))
     if reg:
-        g9.steps = [_twister(z, root, out / "regression", host, reg)]
+        g9.steps = _twister(z, root, out / "regression", host, reg)
     else:
         g9.skip_reason = "no features in the 'regression' group"
     gates.append(g9)
@@ -156,4 +168,4 @@ def outcomes(ctx: Context, root: Path, log: str, tests: list[TestRef]) -> dict[s
 
 def single_test_steps(ctx: Context, root: Path, tests: list[TestRef]) -> list[Step]:
     z = ctx.cfg.section("zephyr")
-    return [_twister(z, root, root / "twister-fix-check", [z["unit_platform"]], tests)]
+    return _twister(z, root, root / "twister-fix-check", [z["unit_platform"]], tests)

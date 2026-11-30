@@ -87,6 +87,12 @@ def test_unknown_group_is_an_error_not_an_empty_pass():
         feat.select(feat.parse(TABLE), groups=["scna"])
 
 
+def test_repeated_header_row_is_not_a_feature():
+    fs = feat.parse(TABLE + "| Feature id | Groups | What it proves | Tests |\n|---|---|---|---|\n"
+                    "| `more` | g | x | LexiTests/More |\n")
+    assert [f.id for f in fs] == ["scan-shelf", "sync-remove", "export", "more"]
+
+
 def test_duplicate_ids_rejected():
     with pytest.raises(feat.FeatureError):
         feat.parse(TABLE + "| `export` | x | dup | a |\n")
@@ -469,3 +475,147 @@ def test_checks_see_the_whole_output_not_its_tail():
     log = []
     assert engine.run_step(engine.Step([sys.executable, "-c", code]), log) == 0
     assert re.search(WARNING, "\n".join(log), re.M)
+
+
+# ---------------------------------------------------------------- Windows (checked on any OS)
+#
+# Windows tools print `C:\app\src\a.c`, `src\a.c` or `file:///C:/app/src/a.c`; git prints
+# `src/a.c`. These feed Windows-style output through the readers and checks.
+
+from cerberus.verify import engine as eng           # noqa: E402
+from cerberus.verify.paths import repo_rel          # noqa: E402
+
+WIN = r"C:\work\app"
+
+
+@pytest.mark.parametrize("raw,want", [
+    (r"C:\work\app\src\shelf.c", "src/shelf.c"),
+    (r"c:\Work\App\src\shelf.c", "src/shelf.c"),            # drive and folder case differ
+    ("file:///C:/work/app/src/Shelf.kt", "src/Shelf.kt"),
+    (r"src\shelf.c", "src/shelf.c"),
+    (r".\src\shelf.c", "src/shelf.c"),
+    (r"C:\work\app\build\..\src\shelf.c", "src/shelf.c"),    # gcov's cwd/../file
+    (r"D:\elsewhere\shelf.c", "D:/elsewhere/shelf.c"),       # outside the repo: never matches
+])
+def test_windows_paths_become_git_paths(raw, want):
+    assert repo_rel(raw, WIN) == want
+
+
+def test_coverage_readers_on_windows_paths(tmp_path):
+    lcov = tmp_path / "c.info"
+    lcov.write_text("SF:C:\\work\\app\\src\\shelf.c\nDA:3,1\nDA:4,0\nend_of_record\n")
+    xml = tmp_path / "coverage.xml"
+    xml.write_text('<coverage><packages><package><classes><class filename="src\\shelf.c"><lines>'
+                   '<line number="3" hits="1"/><line number="4" hits="0"/></lines></class>'
+                   '</classes></package></packages></coverage>')
+    xccov = tmp_path / "x.json"
+    xccov.write_text(json.dumps({"C:\\work\\app\\src\\shelf.c": [
+        {"line": 3, "isExecutable": True, "executionCount": 1},
+        {"line": 4, "isExecutable": True, "executionCount": 0}]}))
+    gcov = tmp_path / "a.gcov.json"
+    gcov.write_text(json.dumps({"current_working_directory": "C:\\work\\app\\build", "files": [
+        {"file": "..\\src\\shelf.c", "lines": [{"line_number": 3, "count": 1}, {"line_number": 4, "count": 0}]}]}))
+    changed = {"src/shelf.c": {3, 4}}
+    for hits in (cov.read_lcov(lcov, Path(WIN)), cov.read_cobertura(xml, Path(WIN)),
+                 cov.read_xccov(xccov, Path(WIN)), cov.read_gcov_json([gcov], Path(WIN))):
+        assert list(hits) == ["src/shelf.c"], hits
+        assert cov.uncovered(changed, hits) == {"src/shelf.c": [4]}     # only the line no test ran
+
+
+def test_c_warnings_on_windows_paths():
+    from cerberus.verify.platforms.c_cmake import WARNING
+    log = ("C:\\work\\app\\src\\shelf.c:12:9: warning: unused variable 'x' [-Wunused-variable]\r\n"
+           "C:\\work\\app\\src\\shelf.c(20): warning C4101: 'y': unreferenced local variable\r\n"
+           "C:\\work\\app\\src\\other.c(5,3): warning C4189: 'z': initialized but not used\r\n")
+    got = [(repo_rel([g for g in m.groups() if g][0], WIN), [g for g in m.groups() if g][1])
+           for m in WARNING.finditer(log)]
+    assert got == [("src/shelf.c", "12"), ("src/shelf.c", "20"), ("src/other.c", "5")]
+
+
+def test_android_warnings_on_windows_paths():
+    import re as _re
+    from cerberus.verify.platforms.android import WARNING
+    log = ("w: file:///C:/work/app/app/src/main/java/demo/Shelf.kt:7:13 Variable 'x' is never used\r\n"
+           "C:\\work\\app\\app\\src\\main\\java\\demo\\Old.java:9: warning: [deprecation] old() is deprecated\r\n")
+    got = [repo_rel([g for g in m.groups() if g][0], WIN) for m in _re.finditer(WARNING, log, _re.M)]
+    assert got == ["app/src/main/java/demo/Shelf.kt", "app/src/main/java/demo/Old.java"]
+
+
+def test_windows_paths_are_shown_unquoted():
+    s = eng.Step(["ctest", "--test-dir", r"C:\work\app\build", "-R", "^(a|b)$", "platform=iOS Simulator"])
+    assert s.show() == r"ctest --test-dir C:\work\app\build -R '^(a|b)$' 'platform=iOS Simulator'"
+
+
+def test_file_steps_need_no_shell(tmp_path):
+    d = tmp_path / "res" / "deep"
+    d.mkdir(parents=True)
+    (d / "a.gcda").write_text("x")
+    (d / "keep.txt").write_text("x")
+    log = []
+    assert eng.run_step(eng.delete_glob(tmp_path, "*.gcda"), log) == 0
+    assert not (d / "a.gcda").exists() and (d / "keep.txt").exists()
+    assert eng.run_step(eng.collect(tmp_path / "store" / "run0", tmp_path / "res", tmp_path / "missing"), log) == 0
+    assert (tmp_path / "store" / "run0" / "0" / "deep" / "keep.txt").exists()
+    assert eng.run_step(eng.remove(tmp_path / "res", tmp_path / "missing", tmp_path / "store"), log) == 0
+    assert not (tmp_path / "res").exists() and not (tmp_path / "store").exists()
+
+
+def test_chunks_keep_each_command_under_budget():
+    fixed = ["gradlew.bat", "--console=plain", ":app:testDebugUnitTest"]
+    groups = [["--tests", f"com.example.feature{i:04d}.SomethingLongerTest.method{i}"] for i in range(500)]
+    runs = eng.chunks(fixed, groups)
+    assert len(runs) > 1 and sum(len(r) for r in runs) == 500
+    for r in runs:
+        assert len(" ".join(fixed + sum(r, []))) <= eng.CMD_BUDGET
+
+
+def _many(n: int, kind="", prefix="f") -> str:
+    return "\n".join(f"| `{prefix}{i}` | g | thing {i} | {kind}com.example.feature{i:04d}.SomethingLongerTest |"
+                     for i in range(n))
+
+
+HEAD = "| Feature id | Groups | What it proves | Tests |\n|---|---|---|---|\n"
+
+
+@pytest.mark.parametrize("platform,toml", [
+    ("c", '[c]\n'),
+    ("android", '[android]\nmodule = "app"\n'),
+    ("zephyr", '[zephyr]\nzephyr_base = "/opt/zephyr"\nboards = ["b"]\n'),
+    ("ios", '[ios]\nproject = "A.xcodeproj"\nscheme = "A"\n'),
+])
+def test_no_shell_commands_and_no_overlong_commands(tmp_path, platform, toml):
+    """Every planned command runs without a POSIX shell, and none is longer than
+    cmd.exe accepts, even with 400 tests selected (C1, C4)."""
+    repo = tmp_path / "app"
+    _commit_table(repo, f'[project]\nplatform = "{platform}"\nfeatures = "docs/features-app.md"\n\n' + toml)
+    (repo / "docs/features-app.md").write_text(HEAD + _many(400) + "\n" + _many(30, "ui:", "u") + "\n")
+    code, out = verify(repo, "verify", "--all", "--dry-run", "--base", "HEAD")
+    cmds = [l[2:] for l in out.splitlines() if l.startswith("$ ")]
+    assert cmds, out
+    for c in cmds:
+        assert c.split()[0] not in ("rm", "find", "sh", "bash", "cp", "mkdir", "xargs"), c
+        # cmd.exe stops at 8191 characters; xcodebuild only runs on macOS (1 MB of arguments)
+        limit = 1_000_000 if platform == "ios" else 8191
+        if not c.startswith(("remove ", "delete ", "collect ")):
+            assert len(c) < limit, (platform, len(c), c[:120])
+        assert " -only-testing:Tests " not in c and "---" not in c
+    if platform in ("c", "android", "zephyr"):    # the 400 unit tests were split, not dropped
+        joined = " ".join(cmds)
+        assert all(f"feature{i:04d}" in joined for i in range(400))
+
+
+def test_twister_is_run_with_python(tmp_path):
+    repo = tmp_path / "fw"
+    _commit_table(repo, '[project]\nplatform = "zephyr"\nfeatures = "docs/features-app.md"\n\n'
+                  '[zephyr]\nzephyr_base = "/opt/zephyr"\nboards = ["b"]\n')
+    code, out = verify(repo, "verify", "--all", "--dry-run", "--base", "HEAD")
+    assert re.search(r"^\$ \S*python\S* /opt/zephyr/scripts/twister ", out, re.M), out
+
+
+def test_gradlew_bat_on_windows(tmp_path, monkeypatch):
+    from cerberus.verify.platforms import android
+    (tmp_path / "gradlew.bat").write_text("@echo off\n")
+    monkeypatch.setattr(android.os, "name", "nt")
+    assert android._gradlew({"gradlew": "./gradlew"}, tmp_path).endswith("gradlew.bat")
+    monkeypatch.setattr(android.os, "name", "posix")
+    assert android._gradlew({"gradlew": "./gradlew"}, tmp_path).endswith("gradlew")

@@ -10,13 +10,13 @@ import subprocess
 from pathlib import Path
 
 from .. import coverage as cov
-from ..engine import Gate, Step
+from ..engine import Gate, Step, remove
 from ..features import TestRef
 from .. import results as res
 from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check, warning_check
 
 XC_FAIL = r"(?:Test Case '-\[(\S+ \S+)\]' failed|✘ Test (\S+?\(\)) .*?failed|Test case '(\S+)' failed)"
-WARNING = r"^(/\S+?\.(?:swift|m|mm|h|c|cpp)):(\d+):\d+: warning: (.+)$"
+WARNING = r"^((?:[A-Za-z]:)?[\\/]\S+?\.(?:swift|m|mm|h|c|cpp)):(\d+):\d+: warning: (.+?)\r?$"
 
 
 def _tests_check(tests: list[TestRef]):
@@ -52,7 +52,7 @@ def _test(i: dict, root: Path, bundle: Path, tests: list[TestRef], extra=(), des
     if i["test_plan"]:
         argv += ["-testPlan", i["test_plan"]]
     argv += [f"-only-testing:{t.name}" for t in tests] + list(extra)
-    return [Step(["rm", "-rf", str(bundle)]), Step(argv, cwd=root)]
+    return [remove(bundle), Step(argv, cwd=root)]
 
 
 def plan(ctx: Context) -> list[Gate]:

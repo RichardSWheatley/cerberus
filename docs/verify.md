@@ -212,6 +212,10 @@ hardware_map = "hardware-map.yml"
 
 Python 3.9 or later runs CERBERUS itself. On 3.9 and 3.10, `cerberus verify` also needs `pip install tomli` to read `cerberus.toml` (3.11 has it built in).
 
+### Windows
+
+`cerberus verify` runs from PowerShell, cmd or Git Bash. It needs no POSIX shell: files are removed and collected by Python, `./gradlew` becomes `gradlew.bat`, and Twister is run with Python. A test list too long for one command (cmd.exe stops at 8191 characters) is split into several runs, and every run's results are checked. Paths from compilers and coverage tools (`C:\app\src\a.c`, `src\a.c`, `file:///C:/app/src/a.c`) are compared in git's form (`src/a.c`), so warnings and changed-line coverage match on Windows the same as elsewhere.
+
 ## How it's tested
 
 `tests/test_verify.py` builds and runs two real projects:

@@ -12,9 +12,11 @@ which is what a release check uses.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,10 +32,82 @@ class Step:
     env: dict[str, str] = field(default_factory=dict)
     timeout: int = 3600
     ok_codes: tuple[int, ...] = (0,)
+    label: str = ""                         # shown instead of argv (helper steps run through Python)
 
     def show(self) -> str:
-        env = " ".join(f"{k}={shlex.quote(v)}" for k, v in self.env.items())
-        return (env + " " if env else "") + shlex.join(self.argv)
+        if self.label:
+            return self.label
+        env = " ".join(f"{k}={quote(v)}" for k, v in self.env.items())
+        return (env + " " if env else "") + " ".join(quote(a) for a in self.argv)
+
+
+_SAFE = re.compile(r"[\w@%+=:,./\\-]+")
+
+
+def quote(arg: str) -> str:
+    """Quote for display only when needed. Backslashes and drive colons are left alone,
+    so a Windows path prints the same way a POSIX one does."""
+    return arg if _SAFE.fullmatch(arg) else shlex.quote(arg)
+
+
+# File operations as Python steps, so they run the same in PowerShell, cmd and bash
+# (rm and find don't exist on Windows outside Git Bash).
+_REMOVE = ("import shutil, sys, pathlib\n"
+           "for a in sys.argv[1:]:\n"
+           "    p = pathlib.Path(a)\n"
+           "    shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)\n")
+_DELETE_GLOB = ("import sys, pathlib\n"
+                "root = pathlib.Path(sys.argv[1])\n"
+                "for p in (root.rglob(sys.argv[2]) if root.exists() else []):\n"
+                "    p.unlink(missing_ok=True)\n")
+_COLLECT = ("import shutil, sys, pathlib\n"
+            "dst = pathlib.Path(sys.argv[1])\n"
+            "for i, a in enumerate(sys.argv[2:]):\n"
+            "    src = pathlib.Path(a)\n"
+            "    if src.is_dir():\n"
+            "        shutil.copytree(src, dst / str(i), dirs_exist_ok=True)\n")
+
+
+def remove(*paths) -> Step:
+    """Delete files or folders; a missing one is fine."""
+    ps = [str(p) for p in paths]
+    return Step([sys.executable, "-c", _REMOVE, *ps], label="remove " + " ".join(quote(p) for p in ps))
+
+
+def delete_glob(root, pattern: str) -> Step:
+    """Delete every file under root matching pattern (e.g. *.gcda)."""
+    return Step([sys.executable, "-c", _DELETE_GLOB, str(root), pattern],
+                label=f"delete {quote(pattern)} under {quote(str(root))}")
+
+
+def collect(dst, *srcs) -> Step:
+    """Copy result folders into dst/<n>/ so a later run of the same task can't erase them."""
+    ss = [str(s) for s in srcs]
+    return Step([sys.executable, "-c", _COLLECT, str(dst), *ss],
+                label=f"collect {' '.join(quote(s) for s in ss)} into {quote(str(dst))}")
+
+
+# Windows runs .bat/.cmd wrappers such as gradlew.bat through cmd.exe, whose command
+# line stops at 8191 characters (CreateProcess allows 32767). Commands that list tests
+# are split so each stays under this.
+CMD_BUDGET = 7000
+
+
+def chunks(fixed: list[str], items: list[list[str]], budget: int = CMD_BUDGET) -> list[list[str]]:
+    """Split per-item argument groups into runs whose full command (fixed + groups)
+    stays within budget characters. Every run gets at least one item."""
+    base = sum(len(a) + 1 for a in fixed)
+    runs, cur, size = [], [], base
+    for group in items:
+        n = sum(len(a) + 1 for a in group)
+        if cur and size + n > budget:
+            runs.append(cur)
+            cur, size = [], base
+        cur.append(group)
+        size += n
+    if cur:
+        runs.append(cur)
+    return runs
 
 
 @dataclass
@@ -121,7 +195,7 @@ def run_gate(gate: Gate, dry_run: bool = False) -> Outcome:
     for step in gate.steps:
         code = run_step(step, log)
         if code not in step.ok_codes:
-            status, detail = FAILED, f"`{shlex.join(step.argv[:4])}…` exited {code}"
+            status, detail = FAILED, f"`{step.label or ' '.join(quote(a) for a in step.argv[:4])}…` exited {code}"
             break
     outcome = Outcome(status, detail, log="\n".join(log), seconds=time.monotonic() - started)
     if gate.check and status == PASSED:

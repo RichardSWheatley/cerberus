@@ -14,6 +14,8 @@ import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from .paths import repo_rel
+
 # path (relative to repo root) -> {line: hits}
 Hits = dict[str, dict[int, int]]
 
@@ -40,13 +42,8 @@ def changed_lines(repo: Path, base: str, exts: tuple[str, ...], exclude: re.Patt
 
 
 def _norm(path: str, repo: Path) -> str:
-    p = Path(path)
-    if p.is_absolute():
-        try:
-            return str(p.resolve().relative_to(repo.resolve()))
-        except ValueError:
-            return str(p)
-    return str(p)
+    """Repo-relative with forward slashes on every OS, so it matches git's paths."""
+    return repo_rel(path, repo)
 
 
 def _merge(hits: Hits, path: str, line: int, count: int) -> None:
@@ -108,7 +105,8 @@ def read_gcov_json(paths: list[Path], repo: Path) -> Hits:
         cwd = data.get("current_working_directory", "")
         for f in data.get("files", []):
             name = f["file"]
-            full = name if Path(name).is_absolute() else str(Path(cwd) / name)
+            full = name if Path(name).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", name) \
+                else cwd.rstrip("/\\") + "/" + name
             rel = _norm(full, repo)
             for ln in f.get("lines", []):
                 _merge(hits, rel, int(ln["line_number"]), int(ln.get("count", 0)))
@@ -143,7 +141,7 @@ def read_cobertura(path: Path, repo: Path, roots: list[Path] | None = None) -> H
     sources = [Path(s.text.strip()) for s in root.iter("source") if s.text and s.text.strip()]
     sources += list(roots or [])
     for cls in root.iter("class"):
-        fname = cls.get("filename", "")
+        fname = cls.get("filename", "").replace("\\", "/")
         full = Path(fname)
         if not full.is_absolute():
             for s in sources:

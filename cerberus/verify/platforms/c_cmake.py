@@ -6,10 +6,15 @@ import re
 from pathlib import Path
 
 from .. import coverage as cov
-from ..engine import FAILED, Gate, Outcome, Step
+from ..engine import FAILED, Gate, Outcome, Step, chunks, delete_glob
+from ..paths import repo_rel
 from ..features import TestRef
 from .. import results as res
 from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check
+
+# GCC/Clang `path:12:5: warning: msg` (path may be `C:\\x\\y.c`) and MSVC
+# `path(12): warning C4101: msg` or `path(12,5): warning C4101: msg`.
+WARNING = re.compile(r"^(?:(\S+?):(\d+):\d+: warning: (.+?)|(\S+?)\((\d+)(?:,\d+)?\) ?: warning (C\d+: .+?))\r?$", re.M)
 
 CTEST_FAIL = r"^\s*\d+\s*-\s*(\S+)\s+\((?:Failed|SEGFAULT|Subprocess aborted|Timeout|Not Run|Exception)"
 
@@ -31,9 +36,14 @@ def _ctest_check(tests: list[TestRef]):
     return test_check([t.name for t in tests], lambda o: res.ctest(o.log))
 
 
-def _ctest(build: Path, tests: list[TestRef], env: dict | None = None) -> Step:
-    return Step(["ctest", "--test-dir", str(build), "--output-on-failure", "--no-tests=error",
-                 "-R", _regex(tests)], env=env or {})
+def _ctest(build: Path, tests: list[TestRef], env: dict | None = None) -> list[Step]:
+    """CTest runs, split when the -R regex would make the command too long for Windows.
+    The result check reads every run's output from the gate log."""
+    fixed = ["ctest", "--test-dir", str(build), "--output-on-failure", "--no-tests=error", "-R", "^()$"]
+    runs = chunks(fixed, [[re.escape(t.name) + "|"] for t in tests])
+    ok = (0,) if len(runs) == 1 else (0, 8)      # 8: some tests failed; the check names them
+    return [Step(fixed[:-1] + ["^(" + "|".join(g[0][:-1] for g in r) + ")$"], env=env or {}, ok_codes=ok)
+            for r in runs]
 
 
 def plan(ctx: Context) -> list[Gate]:
@@ -58,12 +68,11 @@ def plan(ctx: Context) -> list[Gate]:
 
     def warn_check(g: Gate, o: Outcome) -> Outcome:
         found = []
-        for m in re.finditer(r"^(\S+?):(\d+):\d+: warning: (.+)$", o.log, re.M):
-            path = m.group(1)
-            rel = str(Path(path).resolve().relative_to(root.resolve())) if Path(path).is_absolute() and \
-                str(Path(path).resolve()).startswith(str(root.resolve())) else path
+        for m in WARNING.finditer(o.log):
+            path, line, msg = [x for x in m.groups() if x is not None][:3]
+            rel = repo_rel(path, root)
             if not changed_src or ctx.everything or rel in changed_src:
-                found.append(f"{rel}:{m.group(2)}: {m.group(3)}")
+                found.append(f"{rel}:{line}: {msg.strip()}")
         o.findings = sorted(set(found))
         if o.findings:
             o.status, o.detail = FAILED, f"{len(o.findings)} warning(s) in {'changed ' if changed_src and not ctx.everything else ''}files"
@@ -80,12 +89,12 @@ def plan(ctx: Context) -> list[Gate]:
     cov_dir = out / "coverage"
     cov_flags = "--coverage -O0 -g"
     built = _configure(src, cov_dir, cov_flags, "Debug", extra)
-    clean_gcda = Step(["find", str(cov_dir), "-name", "*.gcda", "-delete"], ok_codes=(0, 1))
+    clean_gcda = delete_glob(cov_dir, "*.gcda")
     unit = ctx.tests("unit")
     g4 = Gate(4, "Unit tests", "Each function does what it claims", requires=("cmake", "ctest"),
               check=_ctest_check(unit))
     if unit:
-        g4.steps = built + [clean_gcda, _ctest(cov_dir, unit)]
+        g4.steps = built + [clean_gcda] + _ctest(cov_dir, unit)
     else:
         g4.skip_reason = nothing("unit")
     gates.append(g4)
@@ -95,7 +104,7 @@ def plan(ctx: Context) -> list[Gate]:
               check=_ctest_check(integ))
     if integ:
         # coverage data from earlier runs is cleared by whichever test gate runs first
-        g5.steps = ([] if unit else built + [clean_gcda]) + [_ctest(cov_dir, integ)]
+        g5.steps = ([] if unit else built + [clean_gcda]) + _ctest(cov_dir, integ)
     else:
         g5.skip_reason = nothing("integration")
     gates.append(g5)
@@ -134,11 +143,11 @@ def plan(ctx: Context) -> list[Gate]:
         flags = f"-fsanitize={c['sanitizers']} -fno-omit-frame-pointer -fno-sanitize-recover=all -g -O1"
         env = {"ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
                "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}
-        g7.steps = _configure(src, san_dir, flags, "Debug", extra) + [_ctest(san_dir, san_tests, env)]
+        g7.steps = _configure(src, san_dir, flags, "Debug", extra) + _ctest(san_dir, san_tests, env)
         if c["tsan"]:
             tsan_dir = out / "tsan"
             g7.steps += _configure(src, tsan_dir, "-fsanitize=thread -g -O1", "Debug", extra) + \
-                [_ctest(tsan_dir, san_tests, {"TSAN_OPTIONS": "halt_on_error=1"})]
+                _ctest(tsan_dir, san_tests, {"TSAN_OPTIONS": "halt_on_error=1"})
     else:
         g7.skip_reason = nothing("unit or integration")
     gates.append(g7)
@@ -148,7 +157,7 @@ def plan(ctx: Context) -> list[Gate]:
     g8 = Gate(8, "Performance", "It stays within its budgets", requires=("ctest",),
               check=_ctest_check(perf))
     if perf:
-        g8.steps = [_ctest(out / "release", perf)]
+        g8.steps = _ctest(out / "release", perf)
     else:
         g8.skip_reason = nothing("perf")
     gates.append(g8)
@@ -157,7 +166,7 @@ def plan(ctx: Context) -> list[Gate]:
     reg = ctx.regression_tests("unit", "integration")
     g9 = Gate(9, "Regression", "Past bugs stay fixed", requires=("ctest",), check=_ctest_check(reg))
     if reg:
-        g9.steps = [_ctest(out / "release", reg)]
+        g9.steps = _ctest(out / "release", reg)
     else:
         g9.skip_reason = "no features in the 'regression' group"
     gates.append(g9)
@@ -180,4 +189,4 @@ def outcomes(ctx: Context, root: Path, log: str, tests: list[TestRef]) -> dict[s
 def single_test_steps(ctx: Context, root: Path, tests: list[TestRef]) -> list[Step]:
     c = ctx.cfg.section("c")
     build = root / c["build_dir"] / "fix-check"
-    return _configure(root / c["source_dir"], build, "", "Debug", list(c["cmake_args"])) + [_ctest(build, tests)]
+    return _configure(root / c["source_dir"], build, "", "Debug", list(c["cmake_args"])) + _ctest(build, tests)
