@@ -332,3 +332,17 @@ def test_cerberus_explore_command(tmp_path):
     assert p.returncode == 0, p.stdout + p.stderr
     assert "ok   src/m.c: half()" in p.stdout
     assert (out / "explore.md").read_text(encoding="utf-8").startswith("# Input-space exploration")
+
+
+def test_a_harness_that_stops_without_running_its_cases_is_an_error(tmp_path):
+    """A run that ends before its end marker must never read as 'no failures'."""
+    p = src(tmp_path, "int f(uint8_t x) { return x; }")
+    sig = cx.parse(p, "f")
+    d = cx.domain(sig)
+    b = cx.build(tmp_path / "w", p, sig, d, None, [], [])
+    fake = tmp_path / ("quits.cmd" if os.name == "nt" else "quits.sh")
+    fake.write_text("@exit /b 3\n" if os.name == "nt" else "#!/bin/sh\nexit 3\n", encoding="utf-8")
+    fake.chmod(0o755)
+    assert cx._smoke(b.exe)[0] and not cx._smoke(fake)[0]
+    with pytest.raises(RuntimeError, match="stopped between cases"):
+        cx.run(fake, 256)

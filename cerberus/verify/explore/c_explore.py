@@ -653,16 +653,35 @@ def _link_one(work: Path, cc: str, base: list[str], target_flags: list[str], san
             if p2.returncode == 0 or "libclang_rt" not in p2.stderr.decode("utf-8", "replace"):
                 break
         if p2.returncode == 0:
-            return exe, "", stubs
+            ok, why = _smoke(exe)
+            if ok:
+                return exe, "", stubs
+            return None, why, stubs
         last_err = p2.stderr.decode("utf-8", "replace")
         missing = set(re.findall(r"undefined reference to [`']([A-Za-z_]\w*)'", last_err)) | \
             set(re.findall(r"undefined symbol: _?([A-Za-z_]\w*)", last_err)) | \
-            set(re.findall(r'"_([A-Za-z_]\w*)", referenced from', last_err))
+            set(re.findall(r'"_([A-Za-z_]\w*)", referenced from', last_err)) | \
+            set(re.findall(r"unresolved external symbol _?([A-Za-z_]\w*)", last_err))
         missing -= {"main"}
         if not missing or missing <= set(stubs):
             break
         stubs = sorted(set(stubs) | missing)
     return None, last_err, stubs
+
+
+def _smoke(exe: Path) -> tuple[bool, str]:
+    """A harness that links can still fail to start (a sanitizer runtime DLL that isn't on
+    PATH, say). Run it with no cases: it must reach its end marker."""
+    try:
+        p = subprocess.run([str(exe), str(2 ** 31 - 1)], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"the harness doesn't start: {e}"
+    err = p.stderr.decode("utf-8", "replace")
+    if "@END" in err:
+        return True, ""
+    code = p.returncode
+    shown = f"signal {-code}" if code < 0 else f"0x{code:X}" if code > 255 else str(code)
+    return False, f"the harness doesn't start (exit {shown}): {err[-500:]}"
 
 
 def build(work: Path, target: Path, sig: Signature, doms, explicit, cflags: list[str],
@@ -776,8 +795,10 @@ def run(exe: Path, n_cases: int, case_timeout: float = 5.0, total_timeout: float
                     if reason and sig not in reason:
                         res.crash[current] += f" ({sig})"
                     start = current + 1
-                else:
-                    start = n_cases
+                elif not finished:
+                    code = proc.returncode
+                    raise RuntimeError(f"the harness stopped between cases (exit {code}): "
+                                       + " | ".join(extra[-5:])[-500:])
                 break
             if line.startswith("@G "):
                 res.n_guards = int(line.split()[1])
