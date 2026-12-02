@@ -15,6 +15,7 @@ from .. import coverage as cov
 from ..engine import chunks, remove, Gate, Step
 from ..features import TestRef
 from .. import results as res
+from ..explore.gate import explore_gate
 from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check
 
 TWISTER_FAIL = r"^(?:ERROR|INFO)\s+-\s+\S+\s+(\S+)\s+(?:FAILED|ERROR)"
@@ -159,6 +160,7 @@ def plan(ctx: Context) -> list[Gate]:
     gates.append(g9)
     gates.append(Gate(10, "Mutation testing", "The tests fail when the code is wrong", key="mut",
                       required=False, skip_reason="Mull isn't wired into Twister builds yet"))
+    gates.append(explore_gate(ctx, ctx.base))
     return gates
 
 

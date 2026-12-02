@@ -150,7 +150,7 @@ def cmd_verify(args) -> int:
     cfg.output.mkdir(parents=True, exist_ok=True)
     run_dir = cfg.output / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     ctx = common.Context(cfg=cfg, root=root, selection=selection, all_features=all_features,
-                         changed=changed, everything=args.all, run_dir=run_dir)
+                         changed=changed, everything=args.all, run_dir=run_dir, base=base)
     gates = [_feature_gate(selection)] + plat.plan(ctx)
 
     known = {g.key for g in gates} | {str(g.num) for g in gates}
@@ -331,6 +331,53 @@ def add_parsers(sub) -> None:
     f.add_argument("--config", help="cerberus.toml kept outside the project")
     f.add_argument("--destination", help="xcodebuild test destination")
     f.set_defaults(func=cmd_verify_fix)
+
+    e = sub.add_parser("explore", help="Run C functions over their whole input space and report every result")
+    e.add_argument("file", help="the .c file")
+    e.add_argument("function", nargs="*", help="functions to explore (default: every function in the file)")
+    e.add_argument("--returns", help="allowed results, e.g. --returns='-22, 0..100' (write it with =)")
+    e.add_argument("--base", help="also run the file as it was at this revision and list every changed result")
+    e.add_argument("--budget", type=int, help="cases per function (default 100000)")
+    e.add_argument("--cflag", action="append", help="compiler flag, e.g. --cflag=-Iinclude (repeatable)")
+    e.add_argument("--null-ok", action="store_true", help="a crash only on a NULL input doesn't fail")
+    e.add_argument("--pure", action="store_true", help="a different result on a second call fails")
+    e.add_argument("--out", help="report folder (default: <output>/explore)")
+    e.add_argument("--root", default=".")
+    e.add_argument("--config", help="cerberus.toml kept outside the project")
+    e.set_defaults(func=cmd_explore)
+
+
+def cmd_explore(args) -> int:
+    """cerberus explore FILE [FUNCTION ...]: run C functions over their input space."""
+    import json
+    from .explore.job import main as job_main
+    from .explore.gate import settings
+    root = _repo_root(Path(args.root).resolve())
+    cfg = _load(args, root)
+    s = settings(cfg)
+    f = Path(args.file).resolve()
+    try:
+        rel = f.relative_to(root).as_posix()
+    except ValueError:
+        root, rel = f.parent, f.name
+    funcs = [{"file": rel, "name": n, **({"returns": args.returns} if args.returns else {})} for n in args.function]
+    known = {(x["file"], x["name"]): x for x in s["function"]}
+    funcs = [{**known.get((x["file"], x["name"]), {}), **x} for x in funcs]
+    if args.base and not _resolve(root, args.base):
+        print(f"cerberus: base revision {args.base!r} doesn't exist in {root}", file=sys.stderr)
+        return 2
+    for k, v in (("budget", args.budget), ("null_ok", args.null_ok or None), ("pure", args.pure or None)):
+        if v is not None:
+            s[k] = v
+    s["cflags"] = list(s["cflags"]) + (args.cflag or [])
+    out = Path(args.out).resolve() if args.out else cfg.output / "explore"
+    out.mkdir(parents=True, exist_ok=True)
+    job = {"root": str(root), "out": str(out), "base": args.base or "",
+           "files": [] if args.function else [rel], "functions": funcs,
+           "settings": {k: v for k, v in s.items() if k not in ("function", "exclude", "auto")}}
+    jp = out / "explore-job.json"
+    jp.write_text(json.dumps(job, indent=1), encoding="utf-8")
+    return job_main([str(jp)])
 
 
 def main(argv=None) -> int:

@@ -25,6 +25,7 @@ class Context:
     changed: dict[str, set[int]] = field(default_factory=dict)   # path -> lines
     everything: bool = False                                      # --all
     run_dir: Path | None = None    # this run's own output; results are never read from older runs
+    base: str = ""                 # git base the changed lines are against
 
     def out(self, name: str) -> Path:
         base = self.run_dir or self.cfg.output

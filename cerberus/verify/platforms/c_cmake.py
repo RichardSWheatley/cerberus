@@ -12,6 +12,7 @@ from ..engine import FAILED, Gate, Outcome, Step, chunks, delete_glob
 from ..paths import repo_rel
 from ..features import TestRef
 from .. import results as res
+from ..explore.gate import explore_gate
 from .common import Context, collect_failures, coverage_gate, nothing, static_gate, test_check
 
 # GCC/Clang `path:12:5: warning: msg` (path may be `C:\\x\\y.c`) and MSVC
@@ -202,6 +203,7 @@ def plan(ctx: Context) -> list[Gate]:
     else:
         gm.skip_reason = "set [c] mull_test_binary to a Mull-instrumented test binary"
     gates.append(gm)
+    gates.append(explore_gate(ctx, ctx.base))
     return gates
 
 

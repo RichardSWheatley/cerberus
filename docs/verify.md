@@ -80,6 +80,7 @@ tags in the test code, so the report can name exactly which feature failed.
 | 8 | Performance | `perf:` tests in Release; Xcode enforces the baselines | `benchmark_task`, medians compared with a saved baseline | `perf:` tests in the Release build | `perf:` scenarios |
 | 9 | Regression | every regression-group test | same | same | same |
 | mut | Mutation testing | Muter if `[ios] muter = true` | `pitest_task` | Mull if `mull_test_binary` is set | not yet |
+| exp | Input-space exploration ([explore.md](explore.md)) | not yet | not yet | every function in changed `.c` files | every function in changed `.c` files (host build) |
 
 Gate 1 failing stops the run, since nothing after it can mean anything.
 
