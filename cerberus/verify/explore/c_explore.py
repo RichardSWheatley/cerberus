@@ -657,7 +657,8 @@ def _link_one(work: Path, cc: str, base: list[str], target_flags: list[str], san
             if ok:
                 return exe, "", stubs
             return None, why, stubs
-        last_err = p2.stderr.decode("utf-8", "replace")
+        # MSVC's link.exe reports unresolved symbols on stdout
+        last_err = (p2.stdout + b"\n" + p2.stderr).decode("utf-8", "replace")
         missing = set(re.findall(r"undefined reference to [`']([A-Za-z_]\w*)'", last_err)) | \
             set(re.findall(r"undefined symbol: _?([A-Za-z_]\w*)", last_err)) | \
             set(re.findall(r'"_([A-Za-z_]\w*)", referenced from', last_err)) | \
