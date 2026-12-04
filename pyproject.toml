@@ -1,0 +1,4 @@
+[tool.mutmut]
+source_paths = ["cerberus"]
+only_mutate = ["cerberus/verify/results.py", "cerberus/verify/engine.py"]
+pytest_add_cli_args_test_selection = ["tests/test_verify_properties.py"]

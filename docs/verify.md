@@ -231,6 +231,22 @@ Python 3.9 or later runs CERBERUS itself. On 3.9 and 3.10, `cerberus verify` als
 The iOS tests check the exact xcodebuild commands, because Xcode only runs on macOS.
 
 ```
-pip install pytest
+python -m pip install -r requirements-test.txt
 python -m pytest tests
+```
+
+
+### Property and mutation tests
+
+Hypothesis generates repeatable cases for report parsing and gate execution in
+`tests/test_verify_properties.py`. The regular self-test job runs these cases.
+The Linux mutation job uses those tests against changes to `results.py` and
+`engine.py` and records surviving mutants in the job summary. Survivors are
+tracked as test gaps without enforcing a minimum score.
+
+```sh
+python -m pip install -r requirements-test.txt mutmut==3.10.0
+python -m pytest tests/test_verify_properties.py
+mutmut run --max-children 2
+mutmut results
 ```

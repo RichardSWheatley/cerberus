@@ -42,7 +42,9 @@ def junit_dir(paths: list[Path]) -> dict[str, str]:
                     continue
                 bad = tc.find("failure") is not None or tc.find("error") is not None
                 status = FAILED if bad else PASSED
-                out[f"{cls}.{name}"] = status
+                method = f"{cls}.{name}"
+                if out.get(method) != FAILED:
+                    out[method] = status
                 if out.get(cls) != FAILED:
                     out[cls] = status
     return out

@@ -58,7 +58,7 @@ jobs:
         run: |
           uv pip install pip
           python --version
-          pip install pytest
+          pip install -r requirements-test.txt
           if python -c 'import sys; sys.exit(sys.version_info >= (3, 11))'; then pip install tomli; fi
           if [ "$RUNNER_OS" = "Linux" ]; then pip install semgrep; sudo apt-get update && sudo apt-get install -y cmake gcc; fi
       - name: Every text read and write names its encoding
@@ -66,6 +66,47 @@ jobs:
         run: python tools/fix_encoding.py --check $(git ls-files '*.py')
       - name: Run tests
         run: python -m pytest -q tests
+
+
+  mutation:
+    name: Cerberus mutation tests (report parsers and gates)
+    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'kb-update')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CERBERUS_LLM_API_KEY: ""
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install mutation test tools
+        run: python -m pip install -r requirements-test.txt mutmut==3.10.0
+
+      - name: Run mutation tests
+        run: mutmut run --max-children 2
+
+      - name: Report mutation results
+        run: |
+          mutmut export-cicd-stats
+          python -c 'import json; from pathlib import Path; assert json.loads(Path("mutants/mutmut-cicd-stats.json").read_text(encoding="utf-8"))["total"] > 0'
+          {
+            echo '### Mutation results'
+            echo '```json'
+            cat mutants/mutmut-cicd-stats.json
+            echo
+            echo '```'
+            echo '### Mutant details'
+            echo '```text'
+            mutmut results
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ── Which C files this run covers ───────────────────────────────
   files:
@@ -203,7 +244,7 @@ jobs:
   # ── The one check to require ────────────────────────────────────
   verdict:
     name: CERBERUS verdict
-    needs: [selftest, files, scan, analyze]
+    needs: [selftest, mutation, files, scan, analyze]
     if: always() && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'kb-update')
     runs-on: ubuntu-latest
     steps:

@@ -2,3 +2,5 @@ tests/fixtures/jvm_demo/libs/
 cerberus-out/
 build/cerberus/
 __pycache__/
+.hypothesis/
+mutants/
